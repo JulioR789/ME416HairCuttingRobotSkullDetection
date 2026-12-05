@@ -296,7 +296,9 @@ def project_perspective_matrix(points_3d, focal_px, R_mat, trans_3d, principal_p
     return torch.stack([u, v], dim=-1)
 
 
-def compute_initial_perspective_camera(lm3d_init, pts_2d, weights, yaw_rad, img_size):
+def compute_initial_perspective_camera(
+    lm3d_init, pts_2d, weights, yaw_rad, img_size, fallback_z0=None, ear_pt=None, ear_3d=None
+):
     h, w = img_size
     focal_px = torch.tensor([float(h) * 0.88], dtype=torch.float32, device=lm3d_init.device)
     principal_pt = torch.tensor([w / 2.0, h / 2.0], dtype=torch.float32, device=lm3d_init.device)
@@ -306,22 +308,38 @@ def compute_initial_perspective_camera(lm3d_init, pts_2d, weights, yaw_rad, img_
         R = rodrigues_matrix(rot_init)
         rot_3d = lm3d_init @ R.T
 
-        mask = weights > 0.1
-        p3 = rot_3d[mask]
-        p2 = pts_2d[mask]
+        if pts_2d is None or weights is None:
+            # Reuse the ~1.4 FLAME-unit depth solved from Front.jpg instead of pixel-scale focal_px
+            z0 = (
+                fallback_z0
+                if fallback_z0 is not None
+                else torch.tensor([1.45], dtype=torch.float32, device=lm3d_init.device)
+            )
+            if ear_pt is not None and ear_3d is not None:
+                ear_rot = ear_3d @ R.T
+                tx = ((ear_pt[0] - principal_pt[0]) * z0 / focal_px) - ear_rot[0]
+                ty = (-(ear_pt[1] - principal_pt[1]) * z0 / focal_px) - ear_rot[1]
+                tz = -z0 - ear_rot[2]
+            else:
+                p3_mean = rot_3d.mean(dim=0)
+                tx, ty, tz = -p3_mean[0], -p3_mean[1], -z0 - p3_mean[2]
+            trans_init = torch.tensor([tx.item(), ty.item(), tz.item()], dtype=torch.float32, device=lm3d_init.device)
+        else:
+            mask = weights > 0.1
+            p3 = rot_3d[mask]
+            p2 = pts_2d[mask]
 
-        std_3d = torch.norm(p3[:, :2] - p3[:, :2].mean(dim=0), dim=1).mean() + 1e-6
-        std_2d = torch.norm(p2 - p2.mean(dim=0), dim=1).mean()
+            std_3d = torch.norm(p3[:, :2] - p3[:, :2].mean(dim=0), dim=1).mean() + 1e-6
+            std_2d = torch.norm(p2 - p2.mean(dim=0), dim=1).mean()
 
-        z0 = (focal_px * std_3d) / std_2d
-        p2_mean = p2.mean(dim=0)
-        p3_mean = p3.mean(dim=0)
+            z0 = (focal_px * std_3d) / std_2d
+            p2_mean = p2.mean(dim=0)
+            p3_mean = p3.mean(dim=0)
 
-        tx = ((p2_mean[0] - principal_pt[0]) * z0 / focal_px) - p3_mean[0]
-        ty = (-(p2_mean[1] - principal_pt[1]) * z0 / focal_px) - p3_mean[1]
-        tz = -z0 - p3_mean[2]
-
-        trans_init = torch.tensor([tx.item(), ty.item(), tz.item()], dtype=torch.float32, device=lm3d_init.device)
+            tx = ((p2_mean[0] - principal_pt[0]) * z0 / focal_px) - p3_mean[0]
+            ty = (-(p2_mean[1] - principal_pt[1]) * z0 / focal_px) - p3_mean[1]
+            tz = -z0 - p3_mean[2]
+            trans_init = torch.tensor([tx.item(), ty.item(), tz.item()], dtype=torch.float32, device=lm3d_init.device)
 
     return (
         focal_px,
@@ -439,10 +457,23 @@ def fit_multiview_flame():
             if pts is None:
                 print(f"[INFO] No face in {path} at confidence 0.4, retrying at 0.2...")
                 pts, weights, (h, w), raw_img = extract_2d_landmarks(path, mp_indices, view_name, fallback_detector)
+
             if pts is not None:
                 view_data[view_name] = {
                     "pts": torch.tensor(pts, dtype=torch.float32, device=DEVICE),
                     "weights": torch.tensor(weights, dtype=torch.float32, device=DEVICE),
+                    "size": (h, w),
+                    "img": raw_img,
+                    "ear_pt": None,
+                    "nape_pt": None,
+                    "tragus_idx": None,
+                    "neck_rot": torch.zeros(3, dtype=torch.float32, device=DEVICE, requires_grad=True),
+                }
+            elif view_name in ("left", "right"):
+                print(f"[WARNING] MediaPipe missed {path}; falling back to manual ear/nape anchor alignment.")
+                view_data[view_name] = {
+                    "pts": None,
+                    "weights": None,
                     "size": (h, w),
                     "img": raw_img,
                     "ear_pt": None,
@@ -474,31 +505,46 @@ def fit_multiview_flame():
         )
 
     cam_params = {}
-    for v, data in view_data.items():
-        f_px, r_vec, t_3d, p_pt = compute_initial_perspective_camera(
-            lm3d_zero, data["pts"], data["weights"], init_yaws[v], data["size"]
-        )
-        cam_params[v] = {"focal": f_px, "rot": r_vec, "trans": t_3d, "pp": p_pt}
-
-        if data["ear_pt"] is not None:
-            with torch.no_grad():
-                R = rodrigues_matrix(r_vec)
-                v_rot = flame.v_template @ R.T
+    front_z0 = None
+    for v in ["front", "left", "right"]:
+        if v not in view_data:
+            continue
+        data = view_data[v]
+        with torch.no_grad():
+            R_tmp = rodrigues_matrix(torch.tensor([0.0, init_yaws[v], 0.0], dtype=torch.float32, device=DEVICE))
+            v_rot = flame.v_template @ R_tmp.T
+            if data["ear_pt"] is not None:
                 z_left = v_rot[flame.left_tragus_idx, 2]
                 z_right = v_rot[flame.right_tragus_idx, 2]
                 data["tragus_idx"] = flame.left_tragus_idx if z_left > z_right else flame.right_tragus_idx
+
+        ear_3d_pt = flame.v_template[data["tragus_idx"]] if data["tragus_idx"] is not None else None
+        f_px, r_vec, t_3d, p_pt = compute_initial_perspective_camera(
+            lm3d_zero,
+            data["pts"],
+            data["weights"],
+            init_yaws[v],
+            data["size"],
+            fallback_z0=front_z0,
+            ear_pt=data["ear_pt"],
+            ear_3d=ear_3d_pt,
+        )
+        cam_params[v] = {"focal": f_px, "rot": r_vec, "trans": t_3d, "pp": p_pt}
+        if v == "front":
+            front_z0 = -t_3d[2].detach()
 
     def compute_multiview_loss():
         loss = 0.0
         for v, data in view_data.items():
             verts_v = flame.forward(active_shape, head_rel_neck_rot=data["neck_rot"])
-            lm3d = compute_embedded_landmarks_3d(verts_v, flame.faces_tensor, lmk_face_idx, lmk_b_coords)
 
-            proj = project_perspective(
-                lm3d, cam_params[v]["focal"], cam_params[v]["rot"], cam_params[v]["trans"], cam_params[v]["pp"]
-            )
-            diff_sq = torch.sum((proj - data["pts"]) ** 2, dim=-1)
-            loss += torch.sum(diff_sq * data["weights"])
+            if data["pts"] is not None:
+                lm3d = compute_embedded_landmarks_3d(verts_v, flame.faces_tensor, lmk_face_idx, lmk_b_coords)
+                proj = project_perspective(
+                    lm3d, cam_params[v]["focal"], cam_params[v]["rot"], cam_params[v]["trans"], cam_params[v]["pp"]
+                )
+                diff_sq = torch.sum((proj - data["pts"]) ** 2, dim=-1)
+                loss += torch.sum(diff_sq * data["weights"])
 
             if data["ear_pt"] is not None and data["tragus_idx"] is not None:
                 t_idx = data["tragus_idx"]
@@ -512,8 +558,8 @@ def fit_multiview_flame():
                     verts_v[flame.nape_idx:flame.nape_idx + 1],
                     cam_params[v]["focal"], cam_params[v]["rot"], cam_params[v]["trans"], cam_params[v]["pp"]
                 )[0]
-                # Gentle weight so nape follows neck angle without pushing the back of the skull out
-                loss += 2.5 * torch.sum((nape_proj - data["nape_pt"]) ** 2)
+                nape_w = 10.0 if data["pts"] is None else 2.5
+                loss += nape_w * torch.sum((nape_proj - data["nape_pt"]) ** 2)
 
             loss += 4.0 * torch.sum(data["neck_rot"] ** 2)
         return loss
@@ -565,7 +611,6 @@ def fit_multiview_flame():
 
         for v, data in view_data.items():
             verts_v = flame.forward(active_shape, head_rel_neck_rot=data["neck_rot"])
-            lm3d = compute_embedded_landmarks_3d(verts_v, flame.faces_tensor, lmk_face_idx, lmk_b_coords)
             R_v = rodrigues_matrix(cam_params[v]["rot"])
 
             save_mesh_overlay_visualization(
@@ -580,16 +625,18 @@ def fit_multiview_flame():
             )
 
             vis = data["img"].copy()
-            proj = project_perspective_matrix(
-                lm3d, cam_params[v]["focal"], R_v, cam_params[v]["trans"], cam_params[v]["pp"]
-            ).cpu().numpy()
-            target = data["pts"].cpu().numpy()
-            w_np = data["weights"].cpu().numpy()
+            if data["pts"] is not None:
+                lm3d = compute_embedded_landmarks_3d(verts_v, flame.faces_tensor, lmk_face_idx, lmk_b_coords)
+                proj = project_perspective_matrix(
+                    lm3d, cam_params[v]["focal"], R_v, cam_params[v]["trans"], cam_params[v]["pp"]
+                ).cpu().numpy()
+                target = data["pts"].cpu().numpy()
+                w_np = data["weights"].cpu().numpy()
 
-            for i in range(len(proj)):
-                if w_np[i] > 0.1:
-                    cv2.circle(vis, (int(target[i, 0]), int(target[i, 1])), 4, (0, 255, 0), -1)
-                    cv2.circle(vis, (int(proj[i, 0]), int(proj[i, 1])), 4, (0, 0, 255), -1)
+                for i in range(len(proj)):
+                    if w_np[i] > 0.1:
+                        cv2.circle(vis, (int(target[i, 0]), int(target[i, 1])), 4, (0, 255, 0), -1)
+                        cv2.circle(vis, (int(proj[i, 0]), int(proj[i, 1])), 4, (0, 0, 255), -1)
 
             if data["ear_pt"] is not None and data["tragus_idx"] is not None:
                 t_idx = data["tragus_idx"]
@@ -676,11 +723,6 @@ def fit_multiview_flame():
     mm_per_pixel = CARD_REAL_WIDTH_MM / pixel_dist
 
     with torch.no_grad():
-        # The card's mm-per-pixel only holds at the card's own depth, i.e. the
-        # forehead surface right under it. Find the mesh vertices that project
-        # onto the card and take the nearest one to the camera (the visible
-        # surface the card rests on). The old code took the scalp's *farthest*
-        # point (.min() of camera z = back of the head), which inflated the scale.
         fp = cam_params["front"]
         verts_front = flame.forward(active_shape, head_rel_neck_rot=view_data["front"]["neck_rot"])
         R_front = rodrigues_matrix(fp["rot"])
