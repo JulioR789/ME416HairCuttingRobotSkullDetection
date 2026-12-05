@@ -1,5 +1,8 @@
 import os
+import sys
+import types
 import json
+import time
 import pickle
 import threading
 import webbrowser
@@ -7,26 +10,262 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 import numpy as np
 import trimesh
 
-STL_PATH = "output/safe_skull_boundary.stl"
-MASKS_PATH = "model/FLAME_masks.pkl"
+# Optional pyserial for live ESP32 USB serial bridge
+try:
+    import serial
+    import serial.tools.list_ports
+    HAS_SERIAL = True
+except ImportError:
+    HAS_SERIAL = False
+
+
+# Mock legacy chumpy module so generic_model.pkl unpickles cleanly on Python 3.13
+class _DummyChumpyArray:
+    def __setstate__(self, state):
+        if isinstance(state, dict) and "x" in state:
+            self.x = state["x"]
+        elif isinstance(state, tuple):
+            for item in state:
+                if isinstance(item, dict) and "x" in item:
+                    self.x = item["x"]
+                    break
+
+    def __array__(self, dtype=None):
+        return np.asarray(self.x, dtype=dtype)
+
+
+_chumpy_mock = types.ModuleType("chumpy")
+_chumpy_ch = types.ModuleType("chumpy.ch")
+_chumpy_ch.Ch = _DummyChumpyArray
+_chumpy_mock.ch = _chumpy_ch
+_chumpy_mock.Ch = _DummyChumpyArray
+sys.modules["chumpy"] = _chumpy_mock
+sys.modules["chumpy.ch"] = _chumpy_ch
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_STL_PATH = os.path.join(BASE_DIR, "output", "safe_skull_boundary.stl")
+MODEL_PATH = os.path.join(BASE_DIR, "model", "generic_model.pkl")
+MASKS_PATH = os.path.join(BASE_DIR, "model", "FLAME_masks.pkl")
 PORT = 8050
+
+# Matches Maker ESP32 v1.8 firmware constants
+ESP32_MAX_TRAVEL_MM = 60.0
+ESP32_MAX_TRAVEL_MS = 3200.0
+ESP32_DEADBAND_MM = 5.0
+
+
+class HardwareBridge:
+    """
+    Manages bidirectional communication with the ESP32 linear actuator controller
+    and holds the WIP clipper mocap pose buffer for real-time browser mirroring.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.ser = None
+        self.port_name = None
+        self.connected = False
+        self.last_tx_cmd = "home"
+        self.last_rx_line = "[INIT] Waiting for ESP32 serial..."
+        self.esp32_reported_pos_mm = 0.0
+        self.esp32_target_pos_mm = 0.0
+        self.esp32_is_moving = False
+        self.serial_log = []
+
+        # WIP Clipper Mocap Pose State (6-DOF: x, y, z in mm + nx, ny, nz surface normal)
+        self.mocap_connected = False
+        self.mocap_source = "WIP Stub (Awaiting Tracking Stream)"
+        self.mocap_pose = {
+            "x": 0.0, "y": 95.0, "z": 20.0,
+            "nx": 0.0, "ny": 1.0, "nz": 0.2,
+            "timestamp": 0.0,
+            "valid": False,
+        }
+
+    def log_line(self, line):
+        with self.lock:
+            self.serial_log.append(line)
+            if len(self.serial_log) > 30:
+                self.serial_log.pop(0)
+
+    def list_ports(self):
+        if not HAS_SERIAL:
+            return []
+        return [p.device for p in serial.tools.list_ports.comports()]
+
+    def connect(self, port_name, baud=115200):
+        if not HAS_SERIAL:
+            return False, "pyserial not installed (run: pip install pyserial)"
+        self.disconnect()
+        try:
+            self.ser = serial.Serial(port_name, baudrate=baud, timeout=0.05)
+            time.sleep(1.5)  # Allow ESP32 auto-reset on serial open
+            self.port_name = port_name
+            self.connected = True
+            self.log_line(f"[HOST] Connected to {port_name} @ {baud}")
+            threading.Thread(target=self._read_loop, daemon=True).start()
+            return True, f"Connected to {port_name}"
+        except Exception as exc:
+            self.ser = None
+            self.connected = False
+            return False, str(exc)
+
+    def disconnect(self):
+        self.connected = False
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+        self.port_name = None
+
+    def send_command(self, cmd_str):
+        cmd_clean = cmd_str.strip()
+        if not cmd_clean:
+            return
+        with self.lock:
+            self.last_tx_cmd = cmd_clean
+        self.log_line(f"TX > {cmd_clean}")
+
+        # Parse local mirror target immediately so simulation mirrors outgoing commands
+        lower = cmd_clean.lower()
+        with self.lock:
+            if lower.startswith("goto "):
+                try:
+                    val = float(lower.split()[1])
+                    val = max(0.0, min(ESP32_MAX_TRAVEL_MM, val))
+                    if abs(val - self.esp32_reported_pos_mm) >= ESP32_DEADBAND_MM:
+                        self.esp32_target_pos_mm = val
+                        self.esp32_is_moving = True
+                except ValueError:
+                    pass
+            elif lower == "home":
+                self.esp32_target_pos_mm = 0.0
+                self.esp32_is_moving = True
+            elif lower == "stop":
+                self.esp32_target_pos_mm = self.esp32_reported_pos_mm
+                self.esp32_is_moving = False
+
+        if self.connected and self.ser is not None:
+            try:
+                self.ser.write((cmd_clean + "\n").encode("utf-8"))
+            except Exception as exc:
+                self.log_line(f"[ERR] Serial write failed: {exc}")
+                self.disconnect()
+
+    def _read_loop(self):
+        while self.connected and self.ser is not None:
+            try:
+                raw = self.ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                self.log_line(f"RX < {line}")
+                with self.lock:
+                    self.last_rx_line = line
+                    # Parse Maker ESP32 v1.8 firmware prints:
+                    # "[STOP] Position: 32 mm" or "Position: 32 mm / 150 mm"
+                    if "Position:" in line:
+                        parts = line.split("Position:")[1].strip().split()
+                        if parts:
+                            try:
+                                pos_val = float(parts[0])
+                                self.esp32_reported_pos_mm = pos_val
+                                self.esp32_target_pos_mm = pos_val
+                                self.esp32_is_moving = False
+                            except ValueError:
+                                pass
+                    elif line.startswith("[GOTO] Target:"):
+                        # "[GOTO] Target: 32 mm | Travel time: 1706 ms"
+                        try:
+                            t_str = line.split("Target:")[1].split("mm")[0].strip()
+                            self.esp32_target_pos_mm = float(t_str)
+                            self.esp32_is_moving = True
+                        except ValueError:
+                            pass
+            except Exception:
+                time.sleep(0.05)
+
+    def update_mocap_pose(self, pose_dict):
+        """
+        WIP Ingestion Endpoint for Clipper Motion Capture:
+        Expected payload when mocap integration is finalized:
+          {"x": float, "y": float, "z": float, "nx": float, "ny": float, "nz": float}
+        """
+        with self.lock:
+            self.mocap_pose.update({
+                "x": float(pose_dict.get("x", self.mocap_pose["x"])),
+                "y": float(pose_dict.get("y", self.mocap_pose["y"])),
+                "z": float(pose_dict.get("z", self.mocap_pose["z"])),
+                "nx": float(pose_dict.get("nx", self.mocap_pose["nx"])),
+                "ny": float(pose_dict.get("ny", self.mocap_pose["ny"])),
+                "nz": float(pose_dict.get("nz", self.mocap_pose["nz"])),
+                "timestamp": time.time(),
+                "valid": True,
+            })
+            self.mocap_connected = True
+
+    def get_state(self):
+        with self.lock:
+            return {
+                "has_pyserial": HAS_SERIAL,
+                "ports": self.list_ports(),
+                "serial_connected": self.connected,
+                "port_name": self.port_name,
+                "last_tx_cmd": self.last_tx_cmd,
+                "last_rx_line": self.last_rx_line,
+                "esp32_reported_pos_mm": self.esp32_reported_pos_mm,
+                "esp32_target_pos_mm": self.esp32_target_pos_mm,
+                "esp32_is_moving": self.esp32_is_moving,
+                "serial_log": list(self.serial_log[-10:]),
+                "mocap_connected": self.mocap_connected,
+                "mocap_source": self.mocap_source,
+                "mocap_pose": dict(self.mocap_pose),
+            }
+
+
+BRIDGE = HardwareBridge()
+
+
+def load_canonical_zone_anchors():
+    if not (os.path.exists(MODEL_PATH) and os.path.exists(MASKS_PATH)):
+        return None
+
+    with open(MODEL_PATH, "rb") as f:
+        model_data = pickle.load(f, encoding="latin1")
+    with open(MASKS_PATH, "rb") as f:
+        masks = pickle.load(f, encoding="latin1")
+
+    v_tmpl = np.asarray(model_data["v_template"], dtype=np.float32)
+    vmin = v_tmpl.min(axis=0)
+    vmax = v_tmpl.max(axis=0)
+    span = np.maximum(vmax - vmin, 1e-5)
+    v_norm = (v_tmpl - vmin) / span
+
+    scalp_idx = np.asarray(masks["scalp"], dtype=np.int64)
+    ear_idx = np.concatenate([
+        np.asarray(masks.get("left_ear", []), dtype=np.int64),
+        np.asarray(masks.get("right_ear", []), dtype=np.int64),
+    ])
+
+    scalp_pts = np.round(v_norm[scalp_idx[::2]], 4).ravel().tolist()
+    ear_pts = np.round(v_norm[ear_idx[::2]], 4).ravel().tolist() if len(ear_idx) > 0 else []
+
+    return {
+        "scalp_norm_pts": scalp_pts,
+        "ear_norm_pts": ear_pts,
+    }
 
 
 def build_head_and_zones_json():
-    """
-    Loads the fitted metric skull STL and assigns each vertex to one of the 7 zones:
-      0: NO_CUT (Face / Neck)
-      1: TOP
-      2: LEFT
-      3: RIGHT
-      4: BACK
-      5: NAPE
-      6: EAR_GUARD
-    """
-    if os.path.exists(STL_PATH):
-        mesh = trimesh.load(STL_PATH, process=False)
+    has_stl = os.path.exists(DEFAULT_STL_PATH)
+    if has_stl:
+        mesh = trimesh.load(DEFAULT_STL_PATH, process=False)
         verts = np.asarray(mesh.vertices, dtype=np.float32)
         faces = np.asarray(mesh.faces, dtype=np.int32)
+        source_name = "output/safe_skull_boundary.stl"
     else:
         mesh = trimesh.creation.icosphere(subdivisions=4, radius=85.0)
         mesh.vertices[:, 0] *= 0.88
@@ -34,97 +273,15 @@ def build_head_and_zones_json():
         mesh.vertices[:, 2] *= 1.05
         verts = np.asarray(mesh.vertices, dtype=np.float32)
         faces = np.asarray(mesh.faces, dtype=np.int32)
+        source_name = "Parametric Head (Upload .STL above)"
 
     verts = verts - verts.mean(axis=0)
-    normals = mesh.vertex_normals.astype(np.float32)
-
-    vmin = verts.min(axis=0)
-    vmax = verts.max(axis=0)
-    span = np.maximum(vmax - vmin, 1e-5)
-    nx = (verts[:, 0] - vmin[0]) / span[0]  # 0 (right) -> 1 (left)
-    ny = (verts[:, 1] - vmin[1]) / span[1]  # 0 (neck base) -> 1 (crown top)
-    nz = (verts[:, 2] - vmin[2]) / span[2]  # 0 (back occiput) -> 1 (nose tip)
-
-    zones = np.zeros(len(verts), dtype=np.int32)
-
-    # Use FLAME's true anatomical scalp mask when vertex count matches (5,023 vertices)
-    scalp_mask = np.zeros(len(verts), dtype=bool)
-    ear_mask_pkl = np.zeros(len(verts), dtype=bool)
-    if os.path.exists(MASKS_PATH) and len(verts) == 5023:
-        with open(MASKS_PATH, "rb") as f:
-            masks = pickle.load(f, encoding="latin1")
-        scalp_mask[np.asarray(masks["scalp"], dtype=np.int64)] = True
-        if "left_ear" in masks:
-            ear_mask_pkl[np.asarray(masks["left_ear"], dtype=np.int64)] = True
-        if "right_ear" in masks:
-            ear_mask_pkl[np.asarray(masks["right_ear"], dtype=np.int64)] = True
-    else:
-        scalp_mask = (ny > 0.36) & (nz < 0.72)
-
-    # Strictly bound hair-bearing regions:
-    # - Sides (in front of ears, nz >= 0.42) stop at sideburn/temple level (ny >= 0.50) so nothing grows under the ears
-    # - Rear (behind ears, nz < 0.42) extends down to the occipital nape hairline (ny >= 0.36)
-    in_top_or_sides = scalp_mask & (nz >= 0.42) & (ny >= 0.50) & (nz < 0.76)
-    in_back_or_nape = scalp_mask & (nz < 0.42) & (ny >= 0.36)
-    in_hair_envelope = in_top_or_sides | in_back_or_nape
-
-    # Assign the 5 active cutting zones
-    zones[in_hair_envelope & (ny >= 0.74)] = 1                                       # 1: TOP
-    zones[in_top_or_sides & (ny < 0.74) & (nx >= 0.5)] = 2                           # 2: LEFT
-    zones[in_top_or_sides & (ny < 0.74) & (nx < 0.5)] = 3                            # 3: RIGHT
-    zones[in_back_or_nape & (ny < 0.74) & (ny >= 0.46)] = 4                          # 4: BACK
-    zones[in_back_or_nape & (ny < 0.46) & (nz < 0.34)] = 5                           # 5: NAPE (strictly posterior)
-
-    # Ear Guard exclusion zone around both ears (never generates hair or allows cutting)
-    left_ear_center = np.array([vmin[0] + 0.88 * span[0], vmin[1] + 0.48 * span[1], vmin[2] + 0.46 * span[2]])
-    right_ear_center = np.array([vmin[0] + 0.12 * span[0], vmin[1] + 0.48 * span[1], vmin[2] + 0.46 * span[2]])
-    dist_l_ear = np.linalg.norm(verts - left_ear_center, axis=1)
-    dist_r_ear = np.linalg.norm(verts - right_ear_center, axis=1)
-    ear_proximity = (dist_l_ear < 34.0) | (dist_r_ear < 34.0) | ear_mask_pkl
-    zones[ear_proximity & (ny < 0.62)] = 6                                           # 6: EAR_GUARD
-
-    # Sample 9,500 dense follicles strictly inside cuttable scalp triangles (zones 1..5)
-    rng = np.random.default_rng(42)
-    face_zones = zones[faces]
-    cuttable_face_mask = np.all((face_zones >= 1) & (face_zones <= 5), axis=1)
-    cut_faces = faces[cuttable_face_mask]
-
-    v0 = verts[cut_faces[:, 0]]
-    v1 = verts[cut_faces[:, 1]]
-    v2 = verts[cut_faces[:, 2]]
-    tri_areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
-    probs = tri_areas / np.sum(tri_areas)
-
-    num_follicles = 9500
-    sampled_tris = rng.choice(len(cut_faces), size=num_follicles, p=probs)
-    r1 = np.sqrt(rng.random(num_follicles, dtype=np.float32))
-    r2 = rng.random(num_follicles, dtype=np.float32)
-    w0 = 1.0 - r1
-    w1 = r1 * (1.0 - r2)
-    w2 = r1 * r2
-
-    f_sel = cut_faces[sampled_tris]
-    hair_roots = (
-        w0[:, None] * verts[f_sel[:, 0]] +
-        w1[:, None] * verts[f_sel[:, 1]] +
-        w2[:, None] * verts[f_sel[:, 2]]
-    )
-    hair_normals = (
-        w0[:, None] * normals[f_sel[:, 0]] +
-        w1[:, None] * normals[f_sel[:, 1]] +
-        w2[:, None] * normals[f_sel[:, 2]]
-    )
-    norms = np.linalg.norm(hair_normals, axis=1, keepdims=True)
-    hair_normals = hair_normals / np.maximum(norms, 1e-6)
-    hair_zones = zones[f_sel[:, 0]]
 
     payload = {
         "vertices": np.round(verts, 2).ravel().tolist(),
         "faces": faces.ravel().tolist(),
-        "zones": zones.tolist(),
-        "hair_roots": np.round(hair_roots, 2).ravel().tolist(),
-        "hair_normals": np.round(hair_normals, 3).ravel().tolist(),
-        "hair_zones": hair_zones.tolist(),
+        "source_name": source_name,
+        "anchors": load_canonical_zone_anchors(),
     }
     return json.dumps(payload)
 
@@ -133,171 +290,497 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>ME416 Flowbee Telescoping Shroud & Linear Actuator Simulator</title>
+  <title>AutoTrim — 4-Mode Digital Twin & Haircut Simulator</title>
   <style>
-    * { box-sizing: border-box; font-family: 'Segoe UI', Roboto, sans-serif; }
-    body { margin: 0; overflow: hidden; background: #12151c; color: #eef2f7; display: flex; height: 100vh; }
+    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    body { margin: 0; overflow: hidden; background: #0f172a; color: #f1f5f9; display: flex; height: 100vh; }
+
     #sidebar {
-      width: 355px; background: #1a1f2b; padding: 16px; overflow-y: auto;
-      border-right: 1px solid #2c3446; display: flex; flex-direction: column; gap: 11px; z-index: 10;
+      width: 405px; background: #1e293b; padding: 16px; overflow-y: auto;
+      border-right: 1px solid #334155; display: flex; flex-direction: column; gap: 12px; z-index: 10;
     }
-    h1 { font-size: 16px; margin: 0 0 4px 0; color: #60a5fa; }
-    .sub { font-size: 12px; color: #94a3b8; line-height: 1.4; }
-    .card {
-      background: #232938; border: 1px solid #323c52; border-radius: 8px; padding: 11px;
+
+    .ui-switcher {
+      display: flex; background: #0f172a; border-radius: 10px; padding: 4px; border: 1px solid #334155;
     }
-    .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; margin: 0 0 8px 0; color: #cbd5e1; }
-    .zone-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; font-size: 12.5px; }
-    .zone-label { display: flex; align-items: center; gap: 7px; font-weight: 600; }
-    .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
-    input[type="range"] { width: 115px; accent-color: #3b82f6; }
-    .val-tag { width: 52px; text-align: right; font-variant-numeric: tabular-nums; color: #93c5fd; font-weight: 600; }
-    .telemetry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; font-size: 12px; }
-    .tele-box { background: #161b26; padding: 7px 9px; border-radius: 6px; border: 1px solid #2b3345; }
-    .tele-title { color: #94a3b8; font-size: 10.5px; }
-    .tele-val { font-size: 13.5px; font-weight: 700; margin-top: 2px; }
+    .ui-tab {
+      flex: 1; padding: 8px; text-align: center; font-size: 12px; font-weight: 700;
+      border-radius: 7px; cursor: pointer; color: #94a3b8; transition: 0.2s; border: none; background: transparent;
+    }
+    .ui-tab.active {
+      background: #3b82f6; color: #ffffff; box-shadow: 0 2px 8px rgba(59, 130, 246, 0.35);
+    }
+
+    /* 4-Mode Digital Twin Control Matrix */
+    .twin-box {
+      background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 11px 12px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .twin-header { display: flex; justify-content: space-between; align-items: center; }
+    .twin-title { font-size: 10.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.7px; color: #94a3b8; }
+    .mode-pill {
+      font-size: 10.5px; font-weight: 800; padding: 3px 9px; border-radius: 99px;
+      background: #1e293b; color: #38bdf8; border: 1px solid #38bdf8;
+    }
+    .mode-pill.mirror-act { color: #fbbf24; border-color: #fbbf24; }
+    .mode-pill.mirror-mocap { color: #c084fc; border-color: #c084fc; }
+    .mode-pill.mirror-full { color: #34d399; border-color: #34d399; }
+
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between;
+      background: #1e293b; padding: 7px 10px; border-radius: 7px; border: 1px solid #334155;
+    }
+    .switch-info { display: flex; flex-direction: column; }
+    .switch-name { font-size: 12px; font-weight: 700; color: #f8fafc; }
+    .switch-sub { font-size: 10.5px; color: #94a3b8; }
+    .wip-tag {
+      font-size: 9.5px; font-weight: 800; background: rgba(192, 132, 252, 0.15);
+      color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); border-radius: 4px;
+      padding: 1px 5px; margin-left: 5px;
+    }
+
+    /* Toggle Switch */
+    .toggle-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex-shrink: 0; }
+    .toggle-switch input { opacity: 0; width: 0; height: 0; }
+    .slider-round {
+      position: absolute; cursor: pointer; inset: 0; background-color: #334155;
+      transition: .2s; border-radius: 99px;
+    }
+    .slider-round:before {
+      position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px;
+      background-color: white; transition: .2s; border-radius: 50%;
+    }
+    input:checked + .slider-round { background-color: #10b981; }
+    input:checked + .slider-round:before { transform: translateX(18px); }
+
+    .model-bar {
+      background: #0f172a; border: 1px dashed #475569; border-radius: 9px; padding: 8px 11px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .model-info { display: flex; flex-direction: column; overflow: hidden; }
+    .model-label { font-size: 10px; text-transform: uppercase; color: #94a3b8; font-weight: 700; letter-spacing: 0.5px; }
+    .model-name { font-size: 11.5px; font-weight: 600; color: #38bdf8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .upload-btn {
+      background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 6px;
+      padding: 5px 9px; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .upload-btn:hover { background: #334155; border-color: #38bdf8; }
+
+    .brand-header h1 { font-size: 19px; margin: 0; color: #f8fafc; letter-spacing: -0.3px; }
+    .brand-header p { font-size: 12px; color: #94a3b8; margin: 3px 0 0 0; line-height: 1.4; }
+
+    .section-title {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;
+      color: #94a3b8; margin: 0 0 7px 0;
+    }
+
+    .preset-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .preset-card {
+      background: #0f172a; border: 2px solid #334155; border-radius: 10px; padding: 10px;
+      cursor: pointer; text-align: left; transition: all 0.15s ease; display: flex; flex-direction: column; gap: 3px;
+    }
+    .preset-card:hover { border-color: #60a5fa; transform: translateY(-1px); }
+    .preset-card.selected {
+      border-color: #38bdf8; background: rgba(56, 189, 248, 0.12);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.4);
+    }
+    .preset-top { display: flex; justify-content: space-between; align-items: center; }
+    .preset-name { font-size: 13px; font-weight: 700; color: #f8fafc; }
+    .preset-badge {
+      font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 99px;
+      background: #1e293b; color: #38bdf8; border: 1px solid #334155;
+    }
+    .preset-desc { font-size: 11px; color: #94a3b8; line-height: 1.3; }
+    .preset-specs { font-size: 10.5px; color: #cbd5e1; font-weight: 600; margin-top: 2px; }
+
+    .recipe-summary {
+      background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .recipe-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 5px 7px;
+      font-size: 11px; color: #e2e8f0; flex: 1; min-width: 72px; text-align: center;
+    }
+    .pill span { display: block; font-size: 9.5px; color: #94a3b8; text-transform: uppercase; }
+    .pill strong { font-size: 12.5px; color: #38bdf8; }
+
+    .drawer-toggle {
+      width: 100%; background: #0f172a; border: 1px solid #334155; color: #cbd5e1;
+      padding: 8px 11px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
+      cursor: pointer; display: flex; justify-content: space-between; align-items: center;
+    }
+    .drawer-toggle:hover { border-color: #64748b; }
+    .drawer-content {
+      display: none; background: #0f172a; border: 1px solid #334155; border-top: none;
+      border-radius: 0 0 8px 8px; padding: 11px; margin-top: -6px;
+    }
+    .drawer-content.open { display: block; }
+
+    .progress-wrap { background: #0f172a; border-radius: 8px; padding: 9px 11px; border: 1px solid #334155; }
+    .progress-header { display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 5px; }
+    .progress-bar-bg { height: 7px; background: #1e293b; border-radius: 99px; overflow: hidden; }
+    .progress-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #10b981); transition: width 0.15s; }
+
+    .card { background: #0f172a; border: 1px solid #334155; border-radius: 9px; padding: 10px; }
+    .card h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; margin: 0 0 7px 0; color: #94a3b8; }
+    .zone-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; }
+    .zone-label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+    input[type="range"] { width: 115px; accent-color: #38bdf8; }
+    .val-tag { width: 50px; text-align: right; font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 600; }
+
     .btn-row { display: flex; gap: 7px; flex-wrap: wrap; }
-    button {
-      flex: 1; padding: 8px 9px; border: none; border-radius: 6px; font-weight: 600;
-      cursor: pointer; font-size: 12px; transition: 0.15s;
+    button.action-btn {
+      flex: 1; padding: 10px 11px; border: none; border-radius: 8px; font-weight: 700;
+      cursor: pointer; font-size: 12.5px; transition: 0.15s;
     }
-    .btn-mode-cut {
-      width: 100%; padding: 11px; font-size: 13px; background: #10b981; color: #06281e;
-      border: 2px solid #34d399; border-radius: 7px; font-weight: 700;
+    .btn-start { background: linear-gradient(135deg, #10b981, #059669); color: #ffffff; }
+    .btn-start:hover { filter: brightness(1.08); }
+    .btn-reset { background: #334155; color: #f1f5f9; }
+    .btn-reset:hover { background: #475569; }
+    .btn-mini {
+      padding: 6px 9px; border-radius: 6px; border: 1px solid #475569; background: #1e293b;
+      color: #e2e8f0; font-size: 11px; font-weight: 600; cursor: pointer;
     }
-    .btn-mode-cut:hover { background: #34d399; }
-    .btn-mode-orbit {
-      width: 100%; padding: 11px; font-size: 13px; background: #3b82f6; color: #ffffff;
-      border: 2px solid #93c5fd; border-radius: 7px; font-weight: 700;
+    .btn-mini:hover { background: #334155; border-color: #38bdf8; }
+
+    .telemetry-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 11.5px; }
+    .tele-box { background: #1e293b; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; }
+    .tele-title { color: #94a3b8; font-size: 9.5px; }
+    .tele-val { font-size: 12.5px; font-weight: 700; margin-top: 2px; }
+    .toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; margin-top: 5px; }
+
+    .serial-box {
+      background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 7px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px;
+      color: #a5f3fc; height: 86px; overflow-y: auto; line-height: 1.4;
     }
-    .btn-mode-orbit:hover { background: #2563eb; }
-    .btn-primary { background: #2563eb; color: white; }
-    .btn-primary:hover { background: #1d4ed8; }
-    .btn-danger { background: #dc2626; color: white; }
-    .btn-danger:hover { background: #b91c1c; }
-    .btn-secondary { background: #334155; color: #e2e8f0; }
-    .btn-secondary:hover { background: #475569; }
-    .toggle-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin-top: 6px; }
+    .serial-controls { display: flex; gap: 5px; margin-bottom: 6px; }
+    select, input[type="text"] {
+      background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 6px;
+      padding: 5px 7px; font-size: 11px; flex: 1;
+    }
+
     #viewport { flex: 1; position: relative; cursor: crosshair; }
     #viewport.orbit-mode { cursor: grab; }
     #viewport.dragging { cursor: grabbing; }
-    #hud {
-      position: absolute; top: 14px; left: 14px; background: rgba(18, 21, 28, 0.90);
-      border: 1px solid #334155; border-radius: 8px; padding: 10px 14px; pointer-events: none;
-      font-size: 12px; line-height: 1.55; max-width: 420px;
+
+    #floating-bar {
+      position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px);
+      border: 1px solid #334155; border-radius: 99px; padding: 6px 10px;
+      display: flex; align-items: center; gap: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     }
-    .badge-safe { color: #34d399; font-weight: 700; }
-    .badge-stop { color: #f87171; font-weight: 700; }
-    .badge-move { color: #fbbf24; font-weight: 700; }
+    .pill-btn {
+      border: none; border-radius: 99px; padding: 7px 14px; font-size: 12px; font-weight: 700;
+      cursor: pointer; transition: 0.15s;
+    }
+    .pill-cut { background: #10b981; color: #042f2e; }
+    .pill-orbit { background: #3b82f6; color: #ffffff; }
+    .pill-cam { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 6px 10px; }
+    .pill-cam:hover { background: #334155; }
+
+    #safety-banner {
+      position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.90); border: 1px solid #334155; border-radius: 99px;
+      padding: 7px 16px; font-size: 12px; font-weight: 600; pointer-events: none;
+      display: flex; align-items: center; gap: 8px; white-space: nowrap;
+    }
+    .dot-safe { width: 9px; height: 9px; border-radius: 50%; background: #10b981; display: inline-block; }
+    .dot-stop { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; display: inline-block; }
+
+    .badge-safe { color: #34d399; }
+    .badge-stop { color: #f87171; }
+    .badge-move { color: #fbbf24; }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
   <div id="sidebar">
-    <div>
-      <h1>ME416 Flowbee Actuator Simulator</h1>
-      <div class="sub">7-stage rectangular telescoping shroud + side 12V linear actuator (30 mm/s) with real-time zone length trimming.</div>
+    <!-- Top UI Switcher -->
+    <div class="ui-switcher">
+      <button class="ui-tab active" id="tab-consumer">End-User App</button>
+      <button class="ui-tab" id="tab-engineer">Engineering / Hardware</button>
     </div>
 
-    <div class="card" style="padding:10px;">
-      <h2 style="margin-bottom:6px;">Trackpad / Mouse Mode</h2>
-      <button id="btn-mode-toggle" class="btn-mode-cut">Mode: DRAG CLIPPER (Click to Rotate)</button>
-      <div style="font-size:11px; color:#94a3b8; margin-top:5px; text-align:center;">
-        Tip: Press <b>Spacebar</b> anytime to swap modes
+    <!-- 4-MODE HARDWARE / MOCAP MIRRORING SWITCHES -->
+    <div class="twin-box">
+      <div class="twin-header">
+        <span class="twin-title">Digital Twin Sync Mode</span>
+        <span class="mode-pill" id="mode-badge">1. FULL SIMULATION</span>
       </div>
-    </div>
 
-    <div class="card">
-      <h2>Actuator &amp; Shroud Telemetry</h2>
-      <div class="telemetry-grid">
-        <div class="tele-box">
-          <div class="tele-title">DETECTED ZONE</div>
-          <div class="tele-val" id="tele-zone">TOP</div>
+      <div class="switch-row">
+        <div class="switch-info">
+          <span class="switch-name">Mirror ESP32 Linear Actuator</span>
+          <span class="switch-sub">Syncs shroud stroke to firmware commands (0–60 mm)</span>
         </div>
-        <div class="tele-box">
-          <div class="tele-title">CUTTER &amp; SHROUD</div>
-          <div class="tele-val badge-safe" id="tele-state">BLADE ACTIVE</div>
-        </div>
-        <div class="tele-box">
-          <div class="tele-title">ACTUATOR STROKE</div>
-          <div class="tele-val" id="tele-ext">31.8 mm (1.25")</div>
-        </div>
-        <div class="tele-box">
-          <div class="tele-title">HAIRS TRIMMED</div>
-          <div class="tele-val" id="tele-count">0 / 9500</div>
-        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="chk-mirror-actuator">
+          <span class="slider-round"></span>
+        </label>
       </div>
-    </div>
 
-    <div class="card">
-      <h2>Zone Cut Lengths (Inches)</h2>
-      <div class="zone-row">
-        <span class="zone-label"><span class="swatch" style="background:#eab308"></span>TOP</span>
-        <input type="range" id="len-1" min="0.25" max="2.50" step="0.05" value="1.25">
-        <span class="val-tag" id="val-1">1.25"</span>
-      </div>
-      <div class="zone-row">
-        <span class="zone-label"><span class="swatch" style="background:#22c55e"></span>LEFT</span>
-        <input type="range" id="len-2" min="0.15" max="2.00" step="0.05" value="0.50">
-        <span class="val-tag" id="val-2">0.50"</span>
-      </div>
-      <div class="zone-row">
-        <span class="zone-label"><span class="swatch" style="background:#3b82f6"></span>RIGHT</span>
-        <input type="range" id="len-3" min="0.15" max="2.00" step="0.05" value="0.50">
-        <span class="val-tag" id="val-3">0.50"</span>
-      </div>
-      <div class="zone-row">
-        <span class="zone-label"><span class="swatch" style="background:#a855f7"></span>BACK</span>
-        <input type="range" id="len-4" min="0.15" max="2.00" step="0.05" value="0.50">
-        <span class="val-tag" id="val-4">0.50"</span>
-      </div>
-      <div class="zone-row">
-        <span class="zone-label"><span class="swatch" style="background:#ef4444"></span>NAPE</span>
-        <input type="range" id="len-5" min="0.10" max="1.25" step="0.05" value="0.25">
-        <span class="val-tag" id="val-5">0.25"</span>
-      </div>
-      <div class="zone-row" style="margin-bottom:0; color:#94a3b8;">
-        <span class="zone-label"><span class="swatch" style="background:#f8fafc"></span>EAR / NO_CUT</span>
-        <span style="font-size:11px; font-weight:700; color:#f87171;">BLADE OFF (LOCKED)</span>
+      <div class="switch-row">
+        <div class="switch-info">
+          <span class="switch-name">Mirror Clipper Mocap <span class="wip-tag">WIP</span></span>
+          <span class="switch-sub" id="mocap-sub-label">Drive clipper pose from tracking stream (stub)</span>
+        </div>
+        <label class="toggle-switch">
+          <input type="checkbox" id="chk-mirror-mocap">
+          <span class="slider-round"></span>
+        </label>
       </div>
     </div>
 
-    <div class="card">
-      <h2>Hardware &amp; View Settings</h2>
-      <div class="zone-row">
-        <span>Starting Hair Length</span>
-        <input type="range" id="init-hair" min="1.20" max="3.20" step="0.10" value="2.20">
-        <span class="val-tag" id="val-init-hair">2.20"</span>
+    <!-- Fitted Skull STL Upload Bar -->
+    <div class="model-bar">
+      <div class="model-info">
+        <span class="model-label">Active 3D Head Scan (.STL)</span>
+        <span class="model-name" id="active-stl-name">Loading...</span>
       </div>
-      <div class="toggle-row">
-        <label for="toggle-speed">Realistic 30 mm/s Actuator Speed</label>
-        <input type="checkbox" id="toggle-speed" checked>
+      <label class="upload-btn" for="stl-file-input">Upload .STL</label>
+      <input type="file" id="stl-file-input" accept=".stl" style="display:none;" />
+    </div>
+
+    <!-- =========================================================
+         1. END-USER FACING INTERFACE
+         ========================================================= -->
+    <div id="consumer-panel" style="display:flex; flex-direction:column; gap:11px;">
+      <div class="brand-header">
+        <h1>Choose Your Haircut</h1>
+        <p>Select a style preset below. Our 3D head scan automatically configures guard lengths per zone while keeping your face &amp; ears protected.</p>
       </div>
-      <div class="toggle-row">
-        <label for="toggle-zones">Show Zone Colors on Skull</label>
-        <input type="checkbox" id="toggle-zones" checked>
+
+      <div>
+        <div class="section-title">1. Style Presets</div>
+        <div class="preset-grid" id="preset-grid">
+          <div class="preset-card selected" data-preset="crew">
+            <div class="preset-top">
+              <span class="preset-name">Classic Crew</span>
+              <span class="preset-badge">Popular</span>
+            </div>
+            <div class="preset-desc">Neat, textured top with tapered sides &amp; clean nape.</div>
+            <div class="preset-specs">Top 1.25" · Sides 0.40"</div>
+          </div>
+
+          <div class="preset-card" data-preset="taper">
+            <div class="preset-top">
+              <span class="preset-name">Executive Taper</span>
+              <span class="preset-badge">Medium</span>
+            </div>
+            <div class="preset-desc">Fuller scissor-length top with natural medium sides.</div>
+            <div class="preset-specs">Top 1.75" · Sides 0.75"</div>
+          </div>
+
+          <div class="preset-card" data-preset="hightight">
+            <div class="preset-top">
+              <span class="preset-name">High &amp; Tight</span>
+              <span class="preset-badge">Short</span>
+            </div>
+            <div class="preset-desc">Crisp military-inspired crop with ultra-close fade.</div>
+            <div class="preset-specs">Top 0.75" · Sides 0.20"</div>
+          </div>
+
+          <div class="preset-card" data-preset="buzz">
+            <div class="preset-top">
+              <span class="preset-name">Uniform Buzz</span>
+              <span class="preset-badge">#3 Guard</span>
+            </div>
+            <div class="preset-desc">Clean, even single-length cut all around the head.</div>
+            <div class="preset-specs">All Zones 0.35"</div>
+          </div>
+
+          <div class="preset-card" data-preset="crop">
+            <div class="preset-top">
+              <span class="preset-name">Textured Crop</span>
+              <span class="preset-badge">Modern</span>
+            </div>
+            <div class="preset-desc">Longer crown volume paired with tight back &amp; sides.</div>
+            <div class="preset-specs">Top 1.50" · Sides 0.30"</div>
+          </div>
+
+          <div class="preset-card" data-preset="trim">
+            <div class="preset-top">
+              <span class="preset-name">Light Maintenance</span>
+              <span class="preset-badge">Long</span>
+            </div>
+            <div class="preset-desc">Takes off split ends while keeping natural length.</div>
+            <div class="preset-specs">Top 2.00" · Sides 1.10"</div>
+          </div>
+        </div>
       </div>
-      <div class="toggle-row">
-        <label for="toggle-vacuum">Flowbee Suction Lift</label>
-        <input type="checkbox" id="toggle-vacuum" checked>
+
+      <div>
+        <div class="section-title">2. Auto-Configured Guard Settings</div>
+        <div class="recipe-summary">
+          <div class="recipe-pills">
+            <div class="pill"><span>Top</span><strong id="pill-top">1.25"</strong></div>
+            <div class="pill"><span>Sides</span><strong id="pill-sides">0.40"</strong></div>
+            <div class="pill"><span>Back</span><strong id="pill-back">0.40"</strong></div>
+            <div class="pill"><span>Nape</span><strong id="pill-nape">0.25"</strong></div>
+          </div>
+          <div style="font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between;">
+            <span>Ear &amp; Face Guard: <b style="color:#34d399;">Auto-Locked (0.00")</b></span>
+            <span id="active-preset-tag" style="color:#38bdf8; font-weight:600;">Preset: Classic Crew</span>
+          </div>
+        </div>
+
+        <button class="drawer-toggle" id="btn-drawer" style="margin-top:7px;">
+          <span>Customize Individual Zone Lengths</span>
+          <span id="drawer-arrow">▼</span>
+        </button>
+        <div class="drawer-content" id="drawer-content">
+          <div class="zone-row">
+            <span class="zone-label"><span class="swatch" style="background:#eab308"></span>Top Length</span>
+            <input type="range" id="len-1" min="0.20" max="2.35" step="0.05" value="1.25">
+            <span class="val-tag" id="val-1">1.25"</span>
+          </div>
+          <div class="zone-row">
+            <span class="zone-label"><span class="swatch" style="background:#22c55e"></span>Left Side</span>
+            <input type="range" id="len-2" min="0.15" max="2.00" step="0.05" value="0.40">
+            <span class="val-tag" id="val-2">0.40"</span>
+          </div>
+          <div class="zone-row">
+            <span class="zone-label"><span class="swatch" style="background:#3b82f6"></span>Right Side</span>
+            <input type="range" id="len-3" min="0.15" max="2.00" step="0.05" value="0.40">
+            <span class="val-tag" id="val-3">0.40"</span>
+          </div>
+          <div class="zone-row">
+            <span class="zone-label"><span class="swatch" style="background:#a855f7"></span>Back</span>
+            <input type="range" id="len-4" min="0.15" max="2.00" step="0.05" value="0.40">
+            <span class="val-tag" id="val-4">0.40"</span>
+          </div>
+          <div class="zone-row" style="margin-bottom:0;">
+            <span class="zone-label"><span class="swatch" style="background:#ef4444"></span>Neckline Taper</span>
+            <input type="range" id="len-5" min="0.10" max="1.25" step="0.05" value="0.25">
+            <span class="val-tag" id="val-5">0.25"</span>
+          </div>
+        </div>
       </div>
-      <div class="btn-row" style="margin-top:10px;">
-        <button class="btn-primary" id="btn-auto">Auto-Demo Pass</button>
-        <button class="btn-danger" id="btn-reset">Reset Hair</button>
+
+      <div class="progress-wrap">
+        <div class="progress-header">
+          <span style="font-weight:600; color:#cbd5e1;">Haircut Completion</span>
+          <span id="progress-pct" style="font-weight:700; color:#38bdf8;">0%</span>
+        </div>
+        <div class="progress-bar-bg">
+          <div class="progress-bar-fill" id="progress-fill"></div>
+        </div>
       </div>
-      <div class="btn-row" style="margin-top:7px;">
-        <button class="btn-secondary" data-view="front">Front</button>
-        <button class="btn-secondary" data-view="left">Left</button>
-        <button class="btn-secondary" data-view="right">Right</button>
-        <button class="btn-secondary" data-view="back">Back</button>
+
+      <div class="btn-row">
+        <button class="action-btn btn-start" id="btn-auto-consumer">▶ Start Guided Haircut</button>
+        <button class="action-btn btn-reset" id="btn-reset-consumer" style="flex:0.45;">Reset</button>
+      </div>
+    </div>
+
+    <!-- =========================================================
+         2. ENGINEERING / HARDWARE & MOCAP INTERFACE
+         ========================================================= -->
+    <div id="engineer-panel" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="card">
+        <h2>Actuator &amp; Shroud Telemetry (MAX_TRAVEL = 60 mm / 3200 ms)</h2>
+        <div class="telemetry-grid">
+          <div class="tele-box">
+            <div class="tele-title">DETECTED ZONE</div>
+            <div class="tele-val" id="tele-zone">TOP</div>
+          </div>
+          <div class="tele-box">
+            <div class="tele-title">ACTUATOR STATE</div>
+            <div class="tele-val badge-safe" id="tele-state">BLADE ACTIVE</div>
+          </div>
+          <div class="tele-box">
+            <div class="tele-title">SHROUD STROKE</div>
+            <div class="tele-val" id="tele-ext">31.8 mm (1.25")</div>
+          </div>
+          <div class="tele-box">
+            <div class="tele-title">LAST ESP32 CMD</div>
+            <div class="tele-val" id="tele-cmd" style="color:#fbbf24;">goto 32</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ESP32 Serial Connection & Firmware Command Monitor -->
+      <div class="card">
+        <h2>ESP32 Linear Actuator Link (115200 Baud)</h2>
+        <div class="serial-controls">
+          <select id="serial-port-select">
+            <option value="">No COM port (Virtual Firmware Mode)</option>
+          </select>
+          <button class="btn-mini" id="btn-refresh-ports">↻</button>
+          <button class="btn-mini" id="btn-connect-serial">Connect</button>
+        </div>
+        <div class="serial-controls">
+          <input type="text" id="manual-cmd-input" placeholder="Send cmd: goto 30, home, stop, info..." />
+          <button class="btn-mini" id="btn-send-cmd">Send</button>
+        </div>
+        <div class="serial-box" id="serial-log-box">[INIT] Virtual ESP32 v1.8 ready (60mm / 3200ms)...</div>
+      </div>
+
+      <!-- WIP Clipper Mocap Hook Panel -->
+      <div class="card" style="border-color:#581c87;">
+        <h2 style="color:#c084fc;">Clipper Motion Capture Hook (WIP Placeholder)</h2>
+        <div style="font-size:11px; color:#cbd5e1; line-height:1.4; margin-bottom:6px;">
+          Ready for <code>POST /api/mocap</code> JSON pose stream (<code>{x, y, z, nx, ny, nz}</code>). Subject head-movement compensation is deferred to a future revision.
+        </div>
+        <div class="telemetry-grid">
+          <div class="tele-box">
+            <div class="tele-title">MOCAP STREAM</div>
+            <div class="tele-val" id="tele-mocap-status" style="color:#c084fc;">WIP STANDBY</div>
+          </div>
+          <div class="tele-box">
+            <div class="tele-title">CLIPPER XYZ (MM)</div>
+            <div class="tele-val" id="tele-mocap-xyz" style="font-size:11px;">0.0, 95.0, 20.0</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Hair Physics &amp; Overlay Controls</h2>
+        <div class="zone-row">
+          <span>Starting Hair Length</span>
+          <input type="range" id="init-hair" min="1.20" max="3.20" step="0.10" value="2.20">
+          <span class="val-tag" id="val-init-hair">2.20"</span>
+        </div>
+        <div class="toggle-row">
+          <label for="toggle-gravity">Natural Gravity Hair Drape</label>
+          <input type="checkbox" id="toggle-gravity" checked>
+        </div>
+        <div class="toggle-row">
+          <label for="toggle-vacuum">Flowbee Vacuum Suction Lift</label>
+          <input type="checkbox" id="toggle-vacuum" checked>
+        </div>
+        <div class="toggle-row">
+          <label for="toggle-speed">Firmware Travel Speed (60mm / 3.2s)</label>
+          <input type="checkbox" id="toggle-speed" checked>
+        </div>
+        <div class="toggle-row">
+          <label for="toggle-zones">Show Zone Colors on Skull</label>
+          <input type="checkbox" id="toggle-zones">
+        </div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="action-btn btn-start" id="btn-auto-eng" style="padding:7px; font-size:11.5px;">Guided Haircut Pass</button>
+          <button class="action-btn btn-reset" id="btn-reset-eng" style="padding:7px; font-size:11.5px;">Reset Hair</button>
+        </div>
       </div>
     </div>
   </div>
 
+  <!-- 3D Viewport -->
   <div id="viewport">
-    <div id="hud">
-      <b>Active Mode:</b> <span id="hud-mode" class="badge-safe">DRAG CLIPPER (Click &amp; drag across head to cut)</span><br/>
-      • Use the top sidebar button (or <b>Spacebar</b>) to switch between <b>Drag Clipper</b> and <b>Rotate Camera</b><br/>
-      • <b>Scroll / Pinch:</b> Zoom In &amp; Out
+    <div id="safety-banner">
+      <span class="dot-safe" id="safety-dot"></span>
+      <span id="safety-text">Zone: TOP · Guard Set to 1.25"</span>
+    </div>
+
+    <div id="floating-bar">
+      <button id="btn-mode-toggle" class="pill-btn pill-cut">Mode: Drag Clipper (Space)</button>
+      <button class="pill-btn pill-cam" data-view="front">Front</button>
+      <button class="pill-btn pill-cam" data-view="left">Left</button>
+      <button class="pill-btn pill-cam" data-view="right">Right</button>
+      <button class="pill-btn pill-cam" data-view="back">Back</button>
     </div>
   </div>
 
@@ -313,8 +796,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <script type="module">
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 
-    const HEAD_DATA = __HEAD_DATA_JSON__;
+    const INITIAL_DATA = __HEAD_DATA_JSON__;
+
+    // Matches Maker ESP32 v1.8 firmware constants:
+    // MAX_TRAVEL_DISTANCE = 60 mm, MAX_TRAVEL_TIME = 3200 ms -> 18.75 mm/s
+    const FW_MAX_TRAVEL_MM = 60.0;
+    const FW_MAX_TRAVEL_MS = 3200.0;
+    const FW_SPEED_MM_PER_SEC = FW_MAX_TRAVEL_MM / (FW_MAX_TRAVEL_MS / 1000.0); // 18.75 mm/s
+    const FW_DEADBAND_MM = 5.0;
+
+    const HAIRCUT_PRESETS = {
+      crew:      { name: "Classic Crew",      top: 1.25, left: 0.40, right: 0.40, back: 0.40, nape: 0.25 },
+      taper:     { name: "Executive Taper",   top: 1.75, left: 0.75, right: 0.75, back: 0.75, nape: 0.35 },
+      hightight: { name: "High & Tight",      top: 0.75, left: 0.20, right: 0.20, back: 0.20, nape: 0.15 },
+      buzz:      { name: "Uniform Buzz",      top: 0.35, left: 0.35, right: 0.35, back: 0.35, nape: 0.25 },
+      crop:      { name: "Textured Crop",     top: 1.50, left: 0.30, right: 0.30, back: 0.30, nape: 0.20 },
+      trim:      { name: "Light Maintenance", top: 2.00, left: 1.10, right: 1.10, back: 1.10, nape: 0.60 },
+    };
 
     const ZONE_NAMES = ["NO_CUT", "TOP", "LEFT", "RIGHT", "BACK", "NAPE", "EAR_GUARD"];
     const ZONE_COLORS = [
@@ -328,9 +828,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     ];
     const SKIN_COLOR = new THREE.Color(0xd6a384);
 
+    // Scene & Renderer
     const container = document.getElementById('viewport');
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x12151c);
+    scene.background = new THREE.Color(0x0f172a);
 
     const camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 1, 2000);
     camera.position.set(240, 75, 275);
@@ -344,51 +845,233 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     controls.enableDamping = true;
     controls.target.set(0, 0, 0);
 
+    // =========================================================================
+    // 4-MODE DIGITAL TWIN STATE (Actuator Mirror x Clipper Mocap Mirror)
+    // =========================================================================
+    let mirrorActuator = false;
+    let mirrorMocap = false;
+    let lastSentGotoMm = -999;
+    let lastCommandText = "goto 32";
+
+    const chkActuator = document.getElementById('chk-mirror-actuator');
+    const chkMocap = document.getElementById('chk-mirror-mocap');
+    const modeBadge = document.getElementById('mode-badge');
+
+    function updateDigitalTwinMode() {
+      mirrorActuator = chkActuator.checked;
+      mirrorMocap = chkMocap.checked;
+
+      if (!mirrorActuator && !mirrorMocap) {
+        modeBadge.textContent = "1. FULL SIMULATION";
+        modeBadge.className = "mode-pill";
+      } else if (mirrorActuator && !mirrorMocap) {
+        modeBadge.textContent = "2. ACTUATOR MIRROR";
+        modeBadge.className = "mode-pill mirror-act";
+      } else if (!mirrorActuator && mirrorMocap) {
+        modeBadge.textContent = "3. MOCAP MIRROR (WIP)";
+        modeBadge.className = "mode-pill mirror-mocap";
+      } else {
+        modeBadge.textContent = "4. FULL SYSTEM MIRROR";
+        modeBadge.className = "mode-pill mirror-full";
+      }
+
+      document.getElementById('tele-mocap-status').textContent = mirrorMocap ? "WIP LISTENING" : "WIP STANDBY";
+      document.getElementById('mocap-sub-label').textContent = mirrorMocap
+        ? "WIP: Awaiting live clipper mocap coordinates..."
+        : "Drive clipper pose from tracking stream (stub)";
+    }
+
+    chkActuator.addEventListener('change', () => {
+      updateDigitalTwinMode();
+      if (mirrorActuator) {
+        lastSentGotoMm = -999; // Force immediate sync of current zone target to ESP32
+        dispatchActuatorCommandForZone(currentDetectedZone);
+      }
+    });
+    chkMocap.addEventListener('change', updateDigitalTwinMode);
+    updateDigitalTwinMode();
+
+    // Send outgoing ESP32 command (mirrors Maker ESP32 v1.8 protocol)
+    function sendEsp32Command(cmd) {
+      lastCommandText = cmd;
+      document.getElementById('tele-cmd').textContent = cmd;
+      fetch('/api/esp32/cmd', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cmd })
+      }).catch(() => {});
+    }
+
+    function dispatchActuatorCommandForZone(zoneId) {
+      let desiredMm = 0.0;
+      if (zoneId >= 1 && zoneId <= 5) {
+        desiredMm = Math.min(FW_MAX_TRAVEL_MM, getTargetLengthInches(zoneId) * 25.4);
+      } else {
+        // In NO_CUT / EAR_GUARD, extend telescoping shroud to full 60mm standoff
+        desiredMm = FW_MAX_TRAVEL_MM;
+      }
+
+      targetStrokeMm = desiredMm;
+
+      // Apply Maker ESP32 v1.8 5.0mm deadband before issuing a new serial goto command
+      if (Math.abs(desiredMm - lastSentGotoMm) >= FW_DEADBAND_MM) {
+        lastSentGotoMm = desiredMm;
+        const roundedMm = Math.round(desiredMm);
+        const cmd = (roundedMm === 0) ? "home" : `goto ${roundedMm}`;
+        if (mirrorActuator) {
+          sendEsp32Command(cmd);
+        } else {
+          lastCommandText = `[SIM] ${cmd}`;
+          document.getElementById('tele-cmd').textContent = lastCommandText;
+        }
+      }
+    }
+
+    // Serial Port Controls & Live Status Polling
+    async function refreshSerialPorts() {
+      try {
+        const res = await fetch('/api/state');
+        const st = await res.json();
+        const sel = document.getElementById('serial-port-select');
+        const prev = sel.value;
+        sel.innerHTML = '<option value="">Virtual Firmware Mode (No Board)</option>';
+        for (const p of st.ports) {
+          const opt = document.createElement('option');
+          opt.value = p;
+          opt.textContent = p;
+          sel.appendChild(opt);
+        }
+        if (prev) sel.value = prev;
+        document.getElementById('btn-connect-serial').textContent = st.serial_connected ? "Disconnect" : "Connect";
+      } catch (e) {}
+    }
+
+    document.getElementById('btn-refresh-ports').addEventListener('click', refreshSerialPorts);
+    document.getElementById('btn-connect-serial').addEventListener('click', async () => {
+      const port = document.getElementById('serial-port-select').value;
+      const btn = document.getElementById('btn-connect-serial');
+      if (btn.textContent === "Disconnect") {
+        await fetch('/api/esp32/disconnect', { method: 'POST' });
+        refreshSerialPorts();
+        return;
+      }
+      if (!port) return;
+      await fetch('/api/esp32/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port })
+      });
+      refreshSerialPorts();
+    });
+
+    document.getElementById('btn-send-cmd').addEventListener('click', () => {
+      const inp = document.getElementById('manual-cmd-input');
+      if (!inp.value.trim()) return;
+      sendEsp32Command(inp.value.trim());
+      inp.value = "";
+    });
+
+    // Poll backend hardware/mocap state at 10 Hz when mirroring is active
+    setInterval(async () => {
+      if (!mirrorActuator && !mirrorMocap) return;
+      try {
+        const res = await fetch('/api/state');
+        const st = await res.json();
+
+        if (st.serial_log && st.serial_log.length > 0) {
+          const box = document.getElementById('serial-log-box');
+          box.textContent = st.serial_log.join('\\n');
+          box.scrollTop = box.scrollHeight;
+        }
+
+        // If physical ESP32 is connected and reported a position, mirror it into the 3D shroud
+        if (mirrorActuator && st.serial_connected) {
+          targetStrokeMm = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, st.esp32_target_pos_mm));
+          if (!st.esp32_is_moving) {
+            currentStrokeMm = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, st.esp32_reported_pos_mm));
+            updateTelescopingKinematics(currentStrokeMm);
+            updateTelemetry(currentDetectedZone);
+          }
+        }
+
+        // WIP Clipper Mocap Mirroring Stub: applies incoming 6-DOF pose when valid
+        if (mirrorMocap && st.mocap_pose) {
+          const mp = st.mocap_pose;
+          document.getElementById('tele-mocap-xyz').textContent =
+            `${mp.x.toFixed(1)}, ${mp.y.toFixed(1)}, ${mp.z.toFixed(1)}`;
+          if (mp.valid) {
+            const mPos = new THREE.Vector3(mp.x, mp.y, mp.z);
+            const mNorm = new THREE.Vector3(mp.nx, mp.ny, mp.nz).normalize();
+            moveClipperToSurface(mPos, mNorm);
+          }
+        }
+      } catch (e) {}
+    }, 100);
+
+    refreshSerialPorts();
+
+    // UI Tab Switching
+    const tabConsumer = document.getElementById('tab-consumer');
+    const tabEngineer = document.getElementById('tab-engineer');
+    const consumerPanel = document.getElementById('consumer-panel');
+    const engineerPanel = document.getElementById('engineer-panel');
+
+    tabConsumer.addEventListener('click', () => {
+      tabConsumer.classList.add('active');
+      tabEngineer.classList.remove('active');
+      consumerPanel.classList.remove('hidden');
+      engineerPanel.classList.add('hidden');
+      document.getElementById('toggle-zones').checked = false;
+      updateSkullColors(false);
+    });
+
+    tabEngineer.addEventListener('click', () => {
+      tabEngineer.classList.add('active');
+      tabConsumer.classList.remove('active');
+      engineerPanel.classList.remove('hidden');
+      consumerPanel.classList.add('hidden');
+      document.getElementById('toggle-zones').checked = true;
+      updateSkullColors(true);
+    });
+
+    // Fine-Tune Drawer
+    const btnDrawer = document.getElementById('btn-drawer');
+    const drawerContent = document.getElementById('drawer-content');
+    const drawerArrow = document.getElementById('drawer-arrow');
+    btnDrawer.addEventListener('click', () => {
+      const isOpen = drawerContent.classList.toggle('open');
+      drawerArrow.textContent = isOpen ? "▲" : "▼";
+    });
+
+    // Trackpad / Mouse Mode
     let interactionMode = 'clipper';
     const modeBtn = document.getElementById('btn-mode-toggle');
-    const hudMode = document.getElementById('hud-mode');
 
     function setInteractionMode(mode) {
       interactionMode = mode;
       if (mode === 'clipper') {
-        controls.mouseButtons = {
-          LEFT: null,
-          MIDDLE: THREE.MOUSE.DOLLY,
-          RIGHT: THREE.MOUSE.ROTATE
-        };
-        modeBtn.textContent = "Mode: DRAG CLIPPER (Click to Rotate)";
-        modeBtn.className = "btn-mode-cut";
-        hudMode.textContent = "DRAG CLIPPER (Click & drag across head to cut)";
-        hudMode.className = "badge-safe";
+        controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
+        modeBtn.textContent = "Mode: Drag Clipper (Space)";
+        modeBtn.className = "pill-btn pill-cut";
         container.classList.remove('orbit-mode');
       } else {
-        controls.mouseButtons = {
-          LEFT: THREE.MOUSE.ROTATE,
-          MIDDLE: THREE.MOUSE.DOLLY,
-          RIGHT: THREE.MOUSE.PAN
-        };
-        modeBtn.textContent = "Mode: ROTATE CAMERA (Click to Cut)";
-        modeBtn.className = "btn-mode-orbit";
-        hudMode.textContent = "ROTATE CAMERA (Click & drag to orbit around head)";
-        hudMode.className = "badge-move";
+        controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+        modeBtn.textContent = "Mode: Rotate Camera (Space)";
+        modeBtn.className = "pill-btn pill-orbit";
         container.classList.add('orbit-mode');
       }
     }
-
-    modeBtn.addEventListener('click', () => {
-      setInteractionMode(interactionMode === 'clipper' ? 'orbit' : 'clipper');
-    });
-
+    modeBtn.addEventListener('click', () => setInteractionMode(interactionMode === 'clipper' ? 'orbit' : 'clipper'));
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && document.activeElement.tagName !== 'BUTTON') {
+      if (e.code === 'Space' && document.activeElement.tagName !== 'BUTTON' && document.activeElement.tagName !== 'INPUT') {
         e.preventDefault();
         setInteractionMode(interactionMode === 'clipper' ? 'orbit' : 'clipper');
       }
     });
-
     setInteractionMode('clipper');
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+    // Lighting
+    scene.add(new THREE.AmbientLight(0xffffff, 0.85));
     const dirLight = new THREE.DirectionalLight(0xffffff, 1.15);
     dirLight.position.set(180, 260, 220);
     scene.add(dirLight);
@@ -396,48 +1079,257 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     backLight.position.set(-180, 120, -220);
     scene.add(backLight);
 
-    // Build Skull Mesh
-    const skullGeo = new THREE.BufferGeometry();
-    const verts = new Float32Array(HEAD_DATA.vertices);
-    const faces = new Uint32Array(HEAD_DATA.faces);
-    skullGeo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
-    skullGeo.setIndex(new THREE.BufferAttribute(faces, 1));
-    skullGeo.computeVertexNormals();
+    // =========================================================================
+    // DENSE 24,000-STRAND 3-SEGMENT GRAVITY-DRAPING HAIR + SPATIAL ZONE MAPPER
+    // =========================================================================
+    let activeVerts = null;
+    let activeZones = null;
+    let skullMesh = null;
 
-    const colorArr = new Float32Array(verts.length);
+    const NUM_HAIRS = 24000;
+    let roots = new Float32Array(NUM_HAIRS * 3);
+    let hNormals = new Float32Array(NUM_HAIRS * 3);
+    let hairZones = new Int32Array(NUM_HAIRS);
+    const hairLengthsInches = new Float32Array(NUM_HAIRS);
+    const hairTrimmed = new Uint8Array(NUM_HAIRS);
+
+    const hairPositions = new Float32Array(NUM_HAIRS * 18);
+    const hairColors = new Float32Array(NUM_HAIRS * 18);
+    const hairGeo = new THREE.BufferGeometry();
+    hairGeo.setAttribute('position', new THREE.BufferAttribute(hairPositions, 3));
+    hairGeo.setAttribute('color', new THREE.BufferAttribute(hairColors, 3));
+    const hairLines = new THREE.LineSegments(hairGeo, new THREE.LineBasicMaterial({ vertexColors: true }));
+    scene.add(hairLines);
+
+    let guidedCutWaypoints = [];
+    let suctionActive = true;
+
     function updateSkullColors(showZones) {
-      for (let i = 0; i < HEAD_DATA.zones.length; i++) {
-        const c = showZones ? ZONE_COLORS[HEAD_DATA.zones[i]] : SKIN_COLOR;
+      if (!skullMesh || !activeVerts || !activeZones) return;
+      const colorArr = new Float32Array(activeVerts.length);
+      for (let i = 0; i < activeZones.length; i++) {
+        const c = showZones ? ZONE_COLORS[activeZones[i]] : SKIN_COLOR;
         colorArr[i * 3] = c.r;
         colorArr[i * 3 + 1] = c.g;
         colorArr[i * 3 + 2] = c.b;
       }
-      skullGeo.setAttribute('color', new THREE.BufferAttribute(colorArr, 3));
-      skullGeo.attributes.color.needsUpdate = true;
+      skullMesh.geometry.setAttribute('color', new THREE.BufferAttribute(colorArr, 3));
+      skullMesh.geometry.attributes.color.needsUpdate = true;
     }
-    updateSkullColors(true);
 
-    const skullMesh = new THREE.Mesh(skullGeo, new THREE.MeshStandardMaterial({
-      vertexColors: true, roughness: 0.65, metalness: 0.05
-    }));
-    scene.add(skullMesh);
+    function minDistSqToNormalizedAnchors(nx, ny, nz, anchorFlatArr) {
+      let best = Infinity;
+      for (let j = 0; j < anchorFlatArr.length; j += 3) {
+        const dx = nx - anchorFlatArr[j];
+        const dy = ny - anchorFlatArr[j + 1];
+        const dz = nz - anchorFlatArr[j + 2];
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 < best) best = d2;
+      }
+      return best;
+    }
 
-    // Dense 9,500-strand 2-segment volumetric hair system
-    const numHairs = HEAD_DATA.hair_zones.length;
-    const roots = new Float32Array(HEAD_DATA.hair_roots);
-    const hNormals = new Float32Array(HEAD_DATA.hair_normals);
-    const hairLengthsInches = new Float32Array(numHairs);
-    const hairTrimmed = new Uint8Array(numHairs);
+    function computeZonesAndHairFromMesh(vertsFloat32, facesUint32, sourceLabel) {
+      document.getElementById('active-stl-name').textContent = sourceLabel;
 
-    const hairPositions = new Float32Array(numHairs * 12);
-    const hairColors = new Float32Array(numHairs * 12);
-    const hairGeo = new THREE.BufferGeometry();
-    hairGeo.setAttribute('position', new THREE.BufferAttribute(hairPositions, 3));
-    hairGeo.setAttribute('color', new THREE.BufferAttribute(hairColors, 3));
+      const numVerts = vertsFloat32.length / 3;
+      let cx = 0, cy = 0, cz = 0;
+      for (let i = 0; i < numVerts; i++) {
+        cx += vertsFloat32[i * 3];
+        cy += vertsFloat32[i * 3 + 1];
+        cz += vertsFloat32[i * 3 + 2];
+      }
+      cx /= numVerts; cy /= numVerts; cz /= numVerts;
 
-    const hairLines = new THREE.LineSegments(hairGeo, new THREE.LineBasicMaterial({ vertexColors: true }));
-    scene.add(hairLines);
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let i = 0; i < numVerts; i++) {
+        vertsFloat32[i * 3]     -= cx;
+        vertsFloat32[i * 3 + 1] -= cy;
+        vertsFloat32[i * 3 + 2] -= cz;
+        const x = vertsFloat32[i * 3], y = vertsFloat32[i * 3 + 1], z = vertsFloat32[i * 3 + 2];
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
 
+      const spanX = Math.max(maxX - minX, 1e-5);
+      const spanY = Math.max(maxY - minY, 1e-5);
+      const spanZ = Math.max(maxZ - minZ, 1e-5);
+
+      const zones = new Int32Array(numVerts);
+      const anchors = INITIAL_DATA.anchors;
+      const scalpAnchors = anchors ? anchors.scalp_norm_pts : null;
+      const earAnchors = anchors ? anchors.ear_norm_pts : null;
+
+      for (let i = 0; i < numVerts; i++) {
+        const nx = (vertsFloat32[i * 3]     - minX) / spanX;
+        const ny = (vertsFloat32[i * 3 + 1] - minY) / spanY;
+        const nz = (vertsFloat32[i * 3 + 2] - minZ) / spanZ;
+
+        let isScalp = false;
+        let isNearEar = false;
+
+        if (scalpAnchors && scalpAnchors.length > 0) {
+          const d2Scalp = minDistSqToNormalizedAnchors(nx, ny, nz, scalpAnchors);
+          isScalp = d2Scalp < 0.0085;
+          if (earAnchors && earAnchors.length > 0) {
+            const d2Ear = minDistSqToNormalizedAnchors(nx, ny, nz, earAnchors);
+            isNearEar = d2Ear < 0.0045;
+          }
+        } else {
+          isScalp = (ny > 0.38 && nz < 0.72);
+        }
+
+        const inTopOrSides = isScalp && nz >= 0.42 && ny >= 0.50 && nz < 0.76;
+        const inBackOrNape = isScalp && nz < 0.42 && ny >= 0.36;
+        const inHair = inTopOrSides || inBackOrNape;
+
+        if (inHair && ny >= 0.74) zones[i] = 1;                             // 1: TOP
+        else if (inTopOrSides && ny < 0.74 && nx >= 0.5) zones[i] = 2;      // 2: LEFT
+        else if (inTopOrSides && ny < 0.74 && nx < 0.5) zones[i] = 3;       // 3: RIGHT
+        else if (inBackOrNape && ny < 0.74 && ny >= 0.46) zones[i] = 4;     // 4: BACK
+        else if (inBackOrNape && ny < 0.46 && nz < 0.34) zones[i] = 5;      // 5: NAPE
+
+        if (isNearEar && ny < 0.62) {
+          zones[i] = 6;                                                     // 6: EAR_GUARD
+        }
+      }
+
+      if (skullMesh) scene.remove(skullMesh);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(vertsFloat32, 3));
+      if (facesUint32) {
+        geo.setIndex(new THREE.BufferAttribute(facesUint32, 1));
+      }
+      geo.computeVertexNormals();
+
+      activeVerts = vertsFloat32;
+      activeZones = zones;
+
+      skullMesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+        vertexColors: true, roughness: 0.65, metalness: 0.05
+      }));
+      scene.add(skullMesh);
+      updateSkullColors(document.getElementById('toggle-zones').checked);
+
+      const normAttr = geo.attributes.normal.array;
+      const numTris = facesUint32 ? (facesUint32.length / 3) : (numVerts / 3);
+      const cutTris = [];
+      const triAreas = [];
+      let totalArea = 0;
+
+      for (let t = 0; t < numTris; t++) {
+        const i0 = facesUint32 ? facesUint32[t * 3]     : t * 3;
+        const i1 = facesUint32 ? facesUint32[t * 3 + 1] : t * 3 + 1;
+        const i2 = facesUint32 ? facesUint32[t * 3 + 2] : t * 3 + 2;
+
+        const z0 = zones[i0], z1 = zones[i1], z2 = zones[i2];
+        const cutCount = ((z0 >= 1 && z0 <= 5) ? 1 : 0) + ((z1 >= 1 && z1 <= 5) ? 1 : 0) + ((z2 >= 1 && z2 <= 5) ? 1 : 0);
+        if (cutCount >= 2 && z0 !== 6 && z1 !== 6 && z2 !== 6) {
+          const ax = vertsFloat32[i0 * 3], ay = vertsFloat32[i0 * 3 + 1], az = vertsFloat32[i0 * 3 + 2];
+          const bx = vertsFloat32[i1 * 3] - ax, by = vertsFloat32[i1 * 3 + 1] - ay, bz = vertsFloat32[i1 * 3 + 2] - az;
+          const cx2 = vertsFloat32[i2 * 3] - ax, cy2 = vertsFloat32[i2 * 3 + 1] - ay, cz2 = vertsFloat32[i2 * 3 + 2] - az;
+          const area = 0.5 * Math.hypot(by * cz2 - bz * cy2, bz * cx2 - bx * cz2, bx * cy2 - by * cx2);
+          if (area > 1e-5) {
+            const primaryZone = (z0 >= 1 && z0 <= 5) ? z0 : ((z1 >= 1 && z1 <= 5) ? z1 : z2);
+            cutTris.push([i0, i1, i2, primaryZone]);
+            totalArea += area;
+            triAreas.push(totalArea);
+          }
+        }
+      }
+
+      if (cutTris.length > 0) {
+        for (let f = 0; f < NUM_HAIRS; f++) {
+          const targetA = Math.random() * totalArea;
+          let lo = 0, hi = triAreas.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (triAreas[mid] < targetA) lo = mid + 1;
+            else hi = mid;
+          }
+          const [i0, i1, i2, pZone] = cutTris[lo];
+          const r1 = Math.sqrt(Math.random());
+          const r2 = Math.random();
+          const w0 = 1.0 - r1, w1 = r1 * (1.0 - r2), w2 = r1 * r2;
+
+          roots[f * 3]     = w0 * vertsFloat32[i0 * 3]     + w1 * vertsFloat32[i1 * 3]     + w2 * vertsFloat32[i2 * 3];
+          roots[f * 3 + 1] = w0 * vertsFloat32[i0 * 3 + 1] + w1 * vertsFloat32[i1 * 3 + 1] + w2 * vertsFloat32[i2 * 3 + 1];
+          roots[f * 3 + 2] = w0 * vertsFloat32[i0 * 3 + 2] + w1 * vertsFloat32[i1 * 3 + 2] + w2 * vertsFloat32[i2 * 3 + 2];
+
+          let nx = w0 * normAttr[i0 * 3]     + w1 * normAttr[i1 * 3]     + w2 * normAttr[i2 * 3];
+          let ny = w0 * normAttr[i0 * 3 + 1] + w1 * normAttr[i1 * 3 + 1] + w2 * normAttr[i2 * 3 + 1];
+          let nz = w0 * normAttr[i0 * 3 + 2] + w1 * normAttr[i1 * 3 + 2] + w2 * normAttr[i2 * 3 + 2];
+          const nMag = Math.hypot(nx, ny, nz) || 1.0;
+          hNormals[f * 3] = nx / nMag;
+          hNormals[f * 3 + 1] = ny / nMag;
+          hNormals[f * 3 + 2] = nz / nMag;
+          hairZones[f] = pZone;
+        }
+      }
+
+      guidedCutWaypoints = [];
+      for (const zId of [1, 2, 3, 4, 5]) {
+        const zonePts = [];
+        for (let f = 0; f < NUM_HAIRS; f += 20) {
+          if (hairZones[f] === zId) {
+            zonePts.push({
+              pos: new THREE.Vector3(roots[f * 3], roots[f * 3 + 1], roots[f * 3 + 2]),
+              norm: new THREE.Vector3(hNormals[f * 3], hNormals[f * 3 + 1], hNormals[f * 3 + 2]),
+            });
+          }
+        }
+        zonePts.sort((a, b) => {
+          const bandA = Math.round(a.pos.y / 14.0);
+          const bandB = Math.round(b.pos.y / 14.0);
+          if (bandA !== bandB) return bandB - bandA;
+          return (bandA % 2 === 0) ? (b.pos.z - a.pos.z) : (a.pos.z - b.pos.z);
+        });
+        guidedCutWaypoints.push(...zonePts);
+      }
+
+      resetAllHair();
+      if (guidedCutWaypoints.length > 0) {
+        suctionActive = false;
+        moveClipperToSurface(guidedCutWaypoints[0].pos, guidedCutWaypoints[0].norm);
+      }
+    }
+
+    document.getElementById('stl-file-input').addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const loader = new STLLoader();
+        const parsedGeo = loader.parse(ev.target.result);
+        const posAttr = parsedGeo.attributes.position.array;
+        const vertCount = posAttr.length / 3;
+
+        if (!parsedGeo.index) {
+          const vertMap = new Map();
+          const uniqueVerts = [];
+          const indices = new Uint32Array(vertCount);
+          for (let i = 0; i < vertCount; i++) {
+            const vx = posAttr[i * 3], vy = posAttr[i * 3 + 1], vz = posAttr[i * 3 + 2];
+            const key = `${vx.toFixed(2)},${vy.toFixed(2)},${vz.toFixed(2)}`;
+            let idx = vertMap.get(key);
+            if (idx === undefined) {
+              idx = uniqueVerts.length / 3;
+              vertMap.set(key, idx);
+              uniqueVerts.push(vx, vy, vz);
+            }
+            indices[i] = idx;
+          }
+          computeZonesAndHairFromMesh(new Float32Array(uniqueVerts), indices, file.name);
+        } else {
+          computeZonesAndHairFromMesh(new Float32Array(posAttr), new Uint32Array(parsedGeo.index.array), file.name);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+    });
+
+    // Hair & Clipper State
     let clipperPos = new THREE.Vector3(0, 95, 20);
     let clipperNormal = new THREE.Vector3(0, 1, 0.2).normalize();
     let currentStrokeMm = 31.75;
@@ -447,16 +1339,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function resetAllHair() {
       const initLen = parseFloat(document.getElementById('init-hair').value);
       hairTrimmed.fill(0);
-      for (let i = 0; i < numHairs; i++) {
+      for (let i = 0; i < NUM_HAIRS; i++) {
         hairLengthsInches[i] = initLen;
       }
+      suctionActive = false;
       updateHairGeometry();
       updateTelemetry(currentDetectedZone);
     }
 
     function updateHairGeometry() {
-      const vacuumOn = document.getElementById('toggle-vacuum').checked;
-      for (let i = 0; i < numHairs; i++) {
+      const vacuumOn = document.getElementById('toggle-vacuum').checked && suctionActive;
+      const gravityOn = document.getElementById('toggle-gravity').checked;
+
+      for (let i = 0; i < NUM_HAIRS; i++) {
         const rx = roots[i * 3];
         const ry = roots[i * 3 + 1];
         const rz = roots[i * 3 + 2];
@@ -473,63 +1368,80 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const distToNozzle = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
         const suctionPull = (vacuumOn && distToNozzle < 48.0) ? (1.0 - distToNozzle / 48.0) : 0.0;
-        const lengthFactor = Math.min(lenMm / 50.0, 1.2);
-        const droopMid = 0.22 * lengthFactor * (1.0 - suctionPull);
-        const droopTip = 0.48 * lengthFactor * (1.0 - suctionPull);
+        const gravWeight = gravityOn ? (1.0 - suctionPull) : 0.0;
+        const lengthFlex = Math.min(Math.max((lenMm - 4.0) / 36.0, 0.05), 1.45);
 
-        let mx = nx, my = ny - droopMid, mz = nz;
-        const mMag = Math.sqrt(mx * mx + my * my + mz * mz) || 1.0;
-        mx /= mMag; my /= mMag; mz /= mMag;
+        const crownSweepZ = Math.max(0.0, ny - 0.55) * 0.85;
+        let gx = nx * 0.35;
+        let gy = -1.15;
+        let gz = nz * 0.35 + crownSweepZ;
+        const gMag = Math.hypot(gx, gy, gz) || 1.0;
+        gx /= gMag; gy /= gMag; gz /= gMag;
 
-        const midX = rx + mx * (lenMm * 0.52);
-        const midY = ry + my * (lenMm * 0.52);
-        const midZ = rz + mz * (lenMm * 0.52);
+        const b1 = Math.min(0.45, 0.25 * lengthFlex) * gravWeight;
+        const b2 = Math.min(0.78, 0.55 * lengthFlex) * gravWeight;
+        const b3 = Math.min(0.94, 0.82 * lengthFlex) * gravWeight;
 
-        let tx = nx, ty = ny - droopTip, tz = nz;
-        const tMag = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1.0;
-        tx /= tMag; ty /= tMag; tz /= tMag;
+        let d1x = nx * (1 - b1) + gx * b1;
+        let d1y = ny * (1 - b1) + gy * b1;
+        let d1z = nz * (1 - b1) + gz * b1;
+        let m1 = Math.hypot(d1x, d1y, d1z) || 1.0;
+        d1x /= m1; d1y /= m1; d1z /= m1;
 
-        const tipX = midX + tx * (lenMm * 0.48);
-        const tipY = midY + ty * (lenMm * 0.48);
-        const tipZ = midZ + tz * (lenMm * 0.48);
+        const p1x = rx + d1x * (lenMm * 0.34);
+        const p1y = ry + d1y * (lenMm * 0.34);
+        const p1z = rz + d1z * (lenMm * 0.34);
 
-        const baseIdx = i * 12;
-        hairPositions[baseIdx]     = rx;
-        hairPositions[baseIdx + 1] = ry;
-        hairPositions[baseIdx + 2] = rz;
-        hairPositions[baseIdx + 3] = midX;
-        hairPositions[baseIdx + 4] = midY;
-        hairPositions[baseIdx + 5] = midZ;
+        let d2x = nx * (1 - b2) + gx * b2;
+        let d2y = ny * (1 - b2) + gy * b2;
+        let d2z = nz * (1 - b2) + gz * b2;
+        let m2 = Math.hypot(d2x, d2y, d2z) || 1.0;
+        d2x /= m2; d2y /= m2; d2z /= m2;
 
-        hairPositions[baseIdx + 6]  = midX;
-        hairPositions[baseIdx + 7]  = midY;
-        hairPositions[baseIdx + 8]  = midZ;
-        hairPositions[baseIdx + 9]  = tipX;
-        hairPositions[baseIdx + 10] = tipY;
-        hairPositions[baseIdx + 11] = tipZ;
+        const p2x = p1x + d2x * (lenMm * 0.34);
+        const p2y = p1y + d2y * (lenMm * 0.34);
+        const p2z = p1z + d2z * (lenMm * 0.34);
+
+        let d3x = nx * (1 - b3) + gx * b3;
+        let d3y = ny * (1 - b3) + gy * b3;
+        let d3z = nz * (1 - b3) + gz * b3;
+        let m3 = Math.hypot(d3x, d3y, d3z) || 1.0;
+        d3x /= m3; d3y /= m3; d3z /= m3;
+
+        const tipX = p2x + d3x * (lenMm * 0.32);
+        const tipY = p2y + d3y * (lenMm * 0.32);
+        const tipZ = p2z + d3z * (lenMm * 0.32);
+
+        const baseIdx = i * 18;
+        hairPositions[baseIdx]      = rx;   hairPositions[baseIdx + 1]  = ry;   hairPositions[baseIdx + 2]  = rz;
+        hairPositions[baseIdx + 3]  = p1x;  hairPositions[baseIdx + 4]  = p1y;  hairPositions[baseIdx + 5]  = p1z;
+        hairPositions[baseIdx + 6]  = p1x;  hairPositions[baseIdx + 7]  = p1y;  hairPositions[baseIdx + 8]  = p1z;
+        hairPositions[baseIdx + 9]  = p2x;  hairPositions[baseIdx + 10] = p2y;  hairPositions[baseIdx + 11] = p2z;
+        hairPositions[baseIdx + 12] = p2x;  hairPositions[baseIdx + 13] = p2y;  hairPositions[baseIdx + 14] = p2z;
+        hairPositions[baseIdx + 15] = tipX; hairPositions[baseIdx + 16] = tipY; hairPositions[baseIdx + 17] = tipZ;
 
         const isTrimmed = hairTrimmed[i] === 1;
-        const rootR = 0.14, rootG = 0.10, rootB = 0.08;
-        const tipR  = suctionPull > 0.25 ? 0.65 : (isTrimmed ? 0.46 : 0.34);
-        const tipG  = suctionPull > 0.25 ? 0.55 : (isTrimmed ? 0.36 : 0.25);
-        const tipB  = suctionPull > 0.25 ? 0.38 : (isTrimmed ? 0.24 : 0.17);
+        const rootR = 0.08, rootG = 0.06, rootB = 0.05;
+        const midR  = suctionPull > 0.25 ? 0.42 : (isTrimmed ? 0.24 : 0.19);
+        const midG  = suctionPull > 0.25 ? 0.34 : (isTrimmed ? 0.18 : 0.14);
+        const midB  = suctionPull > 0.25 ? 0.24 : (isTrimmed ? 0.13 : 0.10);
+        const tipR  = suctionPull > 0.25 ? 0.62 : (isTrimmed ? 0.36 : 0.29);
+        const tipG  = suctionPull > 0.25 ? 0.52 : (isTrimmed ? 0.28 : 0.22);
+        const tipB  = suctionPull > 0.25 ? 0.36 : (isTrimmed ? 0.20 : 0.15);
 
-        const midR = 0.5 * (rootR + tipR);
-        const midG = 0.5 * (rootG + tipG);
-        const midB = 0.5 * (rootB + tipB);
-
-        hairColors[baseIdx]     = rootR; hairColors[baseIdx + 1] = rootG; hairColors[baseIdx + 2] = rootB;
-        hairColors[baseIdx + 3] = midR;  hairColors[baseIdx + 4] = midG;  hairColors[baseIdx + 5] = midB;
-        hairColors[baseIdx + 6] = midR;  hairColors[baseIdx + 7] = midG;  hairColors[baseIdx + 8] = midB;
-        hairColors[baseIdx + 9] = tipR;  hairColors[baseIdx + 10] = tipG; hairColors[baseIdx + 11] = tipB;
+        hairColors[baseIdx]      = rootR; hairColors[baseIdx + 1]  = rootG; hairColors[baseIdx + 2]  = rootB;
+        hairColors[baseIdx + 3]  = midR;  hairColors[baseIdx + 4]  = midG;  hairColors[baseIdx + 5]  = midB;
+        hairColors[baseIdx + 6]  = midR;  hairColors[baseIdx + 7]  = midG;  hairColors[baseIdx + 8]  = midB;
+        hairColors[baseIdx + 9]  = tipR;  hairColors[baseIdx + 10] = tipG;  hairColors[baseIdx + 11] = tipB;
+        hairColors[baseIdx + 12] = tipR;  hairColors[baseIdx + 13] = tipG;  hairColors[baseIdx + 14] = tipB;
+        hairColors[baseIdx + 15] = tipR;  hairColors[baseIdx + 16] = tipG;  hairColors[baseIdx + 17] = tipB;
       }
       hairGeo.attributes.position.needsUpdate = true;
       hairGeo.attributes.color.needsUpdate = true;
     }
 
-    // Build 7-stage telescoping Flowbee attachment + side linear actuator
+    // 7-Stage Telescoping Flowbee Shroud + Linear Actuator Assembly
     const endEffector = new THREE.Group();
-
     const matGreyStage = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.45, metalness: 0.25 });
     const matDarkRim   = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.35 });
     const matRedBase   = new THREE.MeshStandardMaterial({ color: 0x991b1b, roughness: 0.45, metalness: 0.2 });
@@ -627,7 +1539,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     const statusHalo = new THREE.Mesh(
       new THREE.RingGeometry(27.0, 29.0, 32),
-      new THREE.MeshBasicMaterial({ color: 0x34d399, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0x10b981, side: THREE.DoubleSide })
     );
     statusHalo.rotation.x = -Math.PI / 2;
     statusHalo.position.y = 0.4;
@@ -636,7 +1548,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     scene.add(endEffector);
 
     function updateTelescopingKinematics(strokeMm) {
-      const clampedStroke = Math.max(0.0, Math.min(72.0, strokeMm));
+      const clampedStroke = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, strokeMm));
       const perStageShift = clampedStroke / (NUM_STAGES - 1);
       for (let s = 0; s < NUM_STAGES; s++) {
         stageMeshes[s].position.y = s * perStageShift;
@@ -657,12 +1569,58 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return 0.0;
     }
 
+    function applyPreset(presetKey) {
+      const p = HAIRCUT_PRESETS[presetKey];
+      if (!p) return;
+
+      document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+      const activeCard = document.querySelector(`.preset-card[data-preset="${presetKey}"]`);
+      if (activeCard) activeCard.classList.add('selected');
+
+      const map = { 1: p.top, 2: p.left, 3: p.right, 4: p.back, 5: p.nape };
+      for (let z = 1; z <= 5; z++) {
+        const slider = document.getElementById(`len-${z}`);
+        const label = document.getElementById(`val-${z}`);
+        slider.value = map[z].toFixed(2);
+        label.textContent = `${map[z].toFixed(2)}"`;
+      }
+
+      document.getElementById('pill-top').textContent = `${p.top.toFixed(2)}"`;
+      document.getElementById('pill-sides').textContent = `${p.left.toFixed(2)}"`;
+      document.getElementById('pill-back').textContent = `${p.back.toFixed(2)}"`;
+      document.getElementById('pill-nape').textContent = `${p.nape.toFixed(2)}"`;
+      document.getElementById('active-preset-tag').textContent = `Preset: ${p.name}`;
+
+      dispatchActuatorCommandForZone(currentDetectedZone);
+      updateTelemetry(currentDetectedZone);
+    }
+
+    document.querySelectorAll('.preset-card').forEach((card) => {
+      card.addEventListener('click', () => applyPreset(card.dataset.preset));
+    });
+
+    function syncConsumerSummaryFromSliders() {
+      const t = parseFloat(document.getElementById('len-1').value).toFixed(2);
+      const l = parseFloat(document.getElementById('len-2').value).toFixed(2);
+      const r = parseFloat(document.getElementById('len-3').value).toFixed(2);
+      const b = parseFloat(document.getElementById('len-4').value).toFixed(2);
+      const n = parseFloat(document.getElementById('len-5').value).toFixed(2);
+
+      document.getElementById('pill-top').textContent = `${t}"`;
+      document.getElementById('pill-sides').textContent = (l === r) ? `${l}"` : `${l}" / ${r}"`;
+      document.getElementById('pill-back').textContent = `${b}"`;
+      document.getElementById('pill-nape').textContent = `${n}"`;
+      document.getElementById('active-preset-tag').textContent = "Preset: Custom Fit";
+      document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+    }
+
     function updateTelemetry(zoneId) {
       const zName = ZONE_NAMES[zoneId] || "NO_CUT";
       const teleZone = document.getElementById('tele-zone');
       const teleState = document.getElementById('tele-state');
       const teleExt = document.getElementById('tele-ext');
-      const teleCount = document.getElementById('tele-count');
+      const safetyDot = document.getElementById('safety-dot');
+      const safetyText = document.getElementById('safety-text');
 
       teleZone.textContent = zName;
       teleZone.style.color = '#' + ZONE_COLORS[zoneId].getHexString();
@@ -674,18 +1632,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const isMoving = Math.abs(targetStrokeMm - currentStrokeMm) > 1.0;
         teleState.textContent = isMoving ? "ACTUATING STROKE..." : "BLADE ACTIVE";
         teleState.className = isMoving ? "tele-val badge-move" : "tele-val badge-safe";
-        statusHalo.material.color.setHex(0x34d399);
+        statusHalo.material.color.setHex(0x10b981);
         matBlade.emissive.setHex(0x0284c7);
+
+        safetyDot.className = "dot-safe";
+        safetyText.textContent = `Cutting ${zName} · Target Guard: ${getTargetLengthInches(zoneId).toFixed(2)}"`;
       } else {
         teleState.textContent = "NO-CUT LOCKOUT";
         teleState.className = "tele-val badge-stop";
         statusHalo.material.color.setHex(0xef4444);
         matBlade.emissive.setHex(0x000000);
+
+        safetyDot.className = "dot-stop";
+        safetyText.textContent = `Safety Pause (${zName}) · Blades Off & Retracted`;
       }
 
       let trimmedCount = 0;
-      for (let i = 0; i < numHairs; i++) trimmedCount += hairTrimmed[i];
-      teleCount.textContent = `${trimmedCount} / ${numHairs}`;
+      for (let i = 0; i < NUM_HAIRS; i++) trimmedCount += hairTrimmed[i];
+
+      const pct = Math.min(100, Math.round((trimmedCount / NUM_HAIRS) * 100));
+      document.getElementById('progress-pct').textContent = `${pct}%`;
+      document.getElementById('progress-fill').style.width = `${pct}%`;
     }
 
     function performCutAtCurrentPosition() {
@@ -697,8 +1664,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const cutRadiusSq = 25.0 * 25.0;
       let didCut = false;
 
-      for (let i = 0; i < numHairs; i++) {
-        const hz = HEAD_DATA.hair_zones[i];
+      for (let i = 0; i < NUM_HAIRS; i++) {
+        const hz = hairZones[i];
         if (hz < 1 || hz > 5) continue;
         const dx = roots[i * 3] - clipperPos.x;
         const dy = roots[i * 3 + 1] - clipperPos.y;
@@ -722,25 +1689,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       endEffector.position.copy(clipperPos);
       endEffector.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), clipperNormal);
 
+      if (!activeVerts || !activeZones) return;
+
       let bestDistSq = Infinity;
       let detectedZone = 0;
-      for (let i = 0; i < HEAD_DATA.zones.length; i++) {
-        const dx = verts[i * 3] - hitPoint.x;
-        const dy = verts[i * 3 + 1] - hitPoint.y;
-        const dz = verts[i * 3 + 2] - hitPoint.z;
+      for (let i = 0; i < activeZones.length; i++) {
+        const dx = activeVerts[i * 3] - hitPoint.x;
+        const dy = activeVerts[i * 3 + 1] - hitPoint.y;
+        const dz = activeVerts[i * 3 + 2] - hitPoint.z;
         const d2 = dx * dx + dy * dy + dz * dz;
         if (d2 < bestDistSq) {
           bestDistSq = d2;
-          detectedZone = HEAD_DATA.zones[i];
+          detectedZone = activeZones[i];
         }
       }
 
       currentDetectedZone = detectedZone;
-      if (detectedZone >= 1 && detectedZone <= 5) {
-        targetStrokeMm = getTargetLengthInches(detectedZone) * 25.4;
-      } else {
-        targetStrokeMm = 68.0;
-      }
+      dispatchActuatorCommandForZone(detectedZone);
 
       if (!document.getElementById('toggle-speed').checked) {
         currentStrokeMm = targetStrokeMm;
@@ -752,12 +1717,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       updateTelemetry(currentDetectedZone);
     }
 
-    // Raycasting for Dragging Clipper Across the Head (only active in 'clipper' mode)
+    // Raycasting for Manual Clipper Dragging (disabled when Clipper Mocap Mirror is driving pose)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let isDraggingClipper = false;
 
     function raycastHead(clientX, clientY) {
+      if (!skullMesh || mirrorMocap) return false;
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -766,6 +1732,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (hits.length > 0) {
         const hit = hits[0];
         const worldNormal = hit.face.normal.clone().transformDirection(skullMesh.matrixWorld);
+        suctionActive = true;
         moveClipperToSurface(hit.point, worldNormal);
         return true;
       }
@@ -773,7 +1740,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     renderer.domElement.addEventListener('pointerdown', (e) => {
-      if (interactionMode === 'clipper' && e.button === 0) {
+      if (interactionMode === 'clipper' && e.button === 0 && !mirrorMocap) {
         isDraggingClipper = true;
         container.classList.add('dragging');
         raycastHead(e.clientX, e.clientY);
@@ -783,24 +1750,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     });
 
     window.addEventListener('pointermove', (e) => {
-      if (interactionMode === 'clipper' && isDraggingClipper) {
+      if (interactionMode === 'clipper' && isDraggingClipper && !mirrorMocap) {
         raycastHead(e.clientX, e.clientY);
       }
     });
 
     window.addEventListener('pointerup', () => {
-      isDraggingClipper = false;
+      if (isDraggingClipper) {
+        isDraggingClipper = false;
+        suctionActive = false;
+        updateHairGeometry();
+      }
       container.classList.remove('dragging');
     });
 
-    // UI Controls
+    // Slider & Toggle Bindings
     for (let z = 1; z <= 5; z++) {
       const slider = document.getElementById(`len-${z}`);
       const label = document.getElementById(`val-${z}`);
       slider.addEventListener('input', () => {
         label.textContent = `${parseFloat(slider.value).toFixed(2)}"`;
+        syncConsumerSummaryFromSliders();
         if (currentDetectedZone === z) {
-          targetStrokeMm = parseFloat(slider.value) * 25.4;
+          dispatchActuatorCommandForZone(z);
         }
       });
     }
@@ -814,8 +1786,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       updateSkullColors(e.target.checked);
     });
 
+    document.getElementById('toggle-gravity').addEventListener('change', updateHairGeometry);
     document.getElementById('toggle-vacuum').addEventListener('change', updateHairGeometry);
-    document.getElementById('btn-reset').addEventListener('click', resetAllHair);
+
+    document.getElementById('btn-reset-consumer').addEventListener('click', resetAllHair);
+    document.getElementById('btn-reset-eng').addEventListener('click', resetAllHair);
 
     const VIEW_PRESETS = {
       front: [0, 30, 340],
@@ -831,28 +1806,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       });
     });
 
-    // Auto-Demo Sweep
+    // Hair-Bounded Guided Haircut Pass (paused if Mocap Mirror is driving clipper)
     let demoRunning = false;
-    document.getElementById('btn-auto').addEventListener('click', () => {
-      if (demoRunning) return;
+    function runGuidedHaircut() {
+      if (demoRunning || guidedCutWaypoints.length === 0 || mirrorMocap) return;
       demoRunning = true;
-      let t = 0;
+      suctionActive = true;
+      let wpIdx = 0;
+      const stepSize = Math.max(1, Math.floor(guidedCutWaypoints.length / 260));
+
       const timer = setInterval(() => {
-        t += 0.03;
-        const angle = t * 2.0;
-        const height = 95 * Math.cos(t * 0.65);
-        const dir = new THREE.Vector3(Math.sin(angle) * 140, height + 20, Math.cos(angle) * 140).normalize();
-        raycaster.set(dir.clone().multiplyScalar(280), dir.clone().negate());
-        const hits = raycaster.intersectObject(skullMesh);
-        if (hits.length > 0) {
-          moveClipperToSurface(hits[0].point, hits[0].face.normal);
-        }
-        if (t > Math.PI * 2.4) {
+        if (wpIdx >= guidedCutWaypoints.length || mirrorMocap) {
           clearInterval(timer);
           demoRunning = false;
+          suctionActive = false;
+          updateHairGeometry();
+          return;
         }
-      }, 25);
-    });
+        const wp = guidedCutWaypoints[wpIdx];
+        moveClipperToSurface(wp.pos, wp.norm);
+        wpIdx += stepSize;
+      }, 22);
+    }
+
+    document.getElementById('btn-auto-consumer').addEventListener('click', runGuidedHaircut);
+    document.getElementById('btn-auto-eng').addEventListener('click', runGuidedHaircut);
 
     window.addEventListener('resize', () => {
       camera.aspect = container.clientWidth / container.clientHeight;
@@ -861,9 +1839,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     });
 
     let lastTime = performance.now();
-    resetAllHair();
+    applyPreset('crew');
+    computeZonesAndHairFromMesh(
+      new Float32Array(INITIAL_DATA.vertices),
+      new Uint32Array(INITIAL_DATA.faces),
+      INITIAL_DATA.source_name
+    );
     updateTelescopingKinematics(currentStrokeMm);
-    moveClipperToSurface(new THREE.Vector3(0, 95, 20), new THREE.Vector3(0, 1, 0.2));
 
     function animate(now) {
       requestAnimationFrame(animate);
@@ -873,7 +1855,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const realisticSpeed = document.getElementById('toggle-speed').checked;
       if (Math.abs(targetStrokeMm - currentStrokeMm) > 0.1) {
         if (realisticSpeed) {
-          const maxStep = 30.0 * dt;
+          // Matches Maker ESP32 v1.8 travel velocity: 60mm / 3200ms = 18.75 mm/s
+          const maxStep = FW_SPEED_MM_PER_SEC * dt;
           const diff = targetStrokeMm - currentStrokeMm;
           currentStrokeMm += Math.sign(diff) * Math.min(Math.abs(diff), maxStep);
         } else {
@@ -895,16 +1878,50 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
 
 def main():
-    print("Loading skull mesh & initializing 7-stage telescoping Flowbee simulator...")
+    print("Loading fitted skull mesh & launching 4-Mode AutoTrim Digital Twin Simulator...")
     head_json = build_head_and_zones_json()
     html_page = HTML_TEMPLATE.replace("__HEAD_DATA_JSON__", head_json)
 
     class SimHandler(SimpleHTTPRequestHandler):
+        def _send_json(self, obj, status=200):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
+            if self.path == "/api/state":
+                self._send_json(BRIDGE.get_state())
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(html_page.encode("utf-8"))
+
+        def do_POST(self):
+            content_len = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
+                data = {}
+
+            if self.path == "/api/esp32/connect":
+                ok, msg = BRIDGE.connect(data.get("port", ""))
+                self._send_json({"ok": ok, "message": msg})
+            elif self.path == "/api/esp32/disconnect":
+                BRIDGE.disconnect()
+                self._send_json({"ok": True})
+            elif self.path == "/api/esp32/cmd":
+                BRIDGE.send_command(data.get("cmd", ""))
+                self._send_json({"ok": True})
+            elif self.path == "/api/mocap":
+                BRIDGE.update_mocap_pose(data)
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"error": "Not found"}, status=404)
 
         def log_message(self, format, *args):
             pass
@@ -917,6 +1934,7 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nSimulator stopped.")
+        BRIDGE.disconnect()
         server.server_close()
 
 
