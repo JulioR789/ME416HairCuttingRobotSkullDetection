@@ -48,16 +48,19 @@ MODEL_PATH = os.path.join(BASE_DIR, "model", "generic_model.pkl")
 MASKS_PATH = os.path.join(BASE_DIR, "model", "FLAME_masks.pkl")
 PORT = 8050
 
-# Matches Maker ESP32 v1.8 firmware constants
-ESP32_MAX_TRAVEL_MM = 60.0
-ESP32_MAX_TRAVEL_MS = 3200.0
-ESP32_DEADBAND_MM = 5.0
+# Mechanical safe travel cap: 40.0 mm max extension (prevents shroud flexing),
+# preserving exact 18.75 mm/s actuator velocity (40mm / 60mm * 3200ms = 2133.3ms)
+ESP32_MAX_TRAVEL_MM = 40.0
+ESP32_SPEED_MM_PER_SEC = 60.0 / 3.2  # 18.75 mm/s
+ESP32_MAX_TRAVEL_MS = (ESP32_MAX_TRAVEL_MM / ESP32_SPEED_MM_PER_SEC) * 1000.0  # 2133.3 ms
+ESP32_DEADBAND_MM = 1.5
 
 
 class HardwareBridge:
     """
-    Manages bidirectional communication with the ESP32 linear actuator controller
-    and holds the WIP clipper mocap pose buffer for real-time browser mirroring.
+    Non-blocking, preemptive hardware bridge for the ESP32 linear actuator.
+    Caps max extension at 40.0 mm and overwrites pending/in-flight commands
+    immediately when a newer zone or home command arrives.
     """
     def __init__(self):
         self.lock = threading.Lock()
@@ -69,7 +72,13 @@ class HardwareBridge:
         self.esp32_reported_pos_mm = 0.0
         self.esp32_target_pos_mm = 0.0
         self.esp32_is_moving = False
+        self.last_motion_update_t = time.time()
         self.serial_log = []
+
+        # Preemptive latest-command slot (overwrites stale commands)
+        self._pending_cmd = None
+        self._cmd_event = threading.Event()
+        self._worker_started = False
 
         # WIP Clipper Mocap Pose State (6-DOF: x, y, z in mm + nx, ny, nz surface normal)
         self.mocap_connected = False
@@ -80,6 +89,24 @@ class HardwareBridge:
             "timestamp": 0.0,
             "valid": False,
         }
+
+    def _start_tx_worker(self):
+        if not self._worker_started:
+            self._worker_started = True
+            threading.Thread(target=self._tx_worker_loop, daemon=True).start()
+
+    def _advance_estimated_position_locked(self):
+        now = time.time()
+        dt = max(0.0, now - self.last_motion_update_t)
+        self.last_motion_update_t = now
+        if self.esp32_is_moving:
+            diff = self.esp32_target_pos_mm - self.esp32_reported_pos_mm
+            step = ESP32_SPEED_MM_PER_SEC * dt
+            if abs(diff) <= step:
+                self.esp32_reported_pos_mm = self.esp32_target_pos_mm
+                self.esp32_is_moving = False
+            else:
+                self.esp32_reported_pos_mm += (step if diff > 0 else -step)
 
     def log_line(self, line):
         with self.lock:
@@ -96,12 +123,20 @@ class HardwareBridge:
         if not HAS_SERIAL:
             return False, "pyserial not installed (run: pip install pyserial)"
         self.disconnect()
+        self._start_tx_worker()
         try:
-            self.ser = serial.Serial(port_name, baudrate=baud, timeout=0.05)
+            self.ser = serial.Serial(port_name, baudrate=baud, timeout=0.05, write_timeout=0.1)
             time.sleep(1.5)  # Allow ESP32 auto-reset on serial open
+            self.ser.reset_input_buffer()
+            self.ser.reset_output_buffer()
             self.port_name = port_name
             self.connected = True
-            self.log_line(f"[HOST] Connected to {port_name} @ {baud}")
+            with self.lock:
+                self.esp32_reported_pos_mm = 0.0
+                self.esp32_target_pos_mm = 0.0
+                self.esp32_is_moving = False
+                self.last_motion_update_t = time.time()
+            self.log_line(f"[HOST] Connected to {port_name} @ {baud} (Max Stroke: {ESP32_MAX_TRAVEL_MM:.0f}mm)")
             threading.Thread(target=self._read_loop, daemon=True).start()
             return True, f"Connected to {port_name}"
         except Exception as exc:
@@ -119,39 +154,73 @@ class HardwareBridge:
             self.ser = None
         self.port_name = None
 
-    def send_command(self, cmd_str):
+    def send_command(self, cmd_str, preempt=True):
+        """
+        Clamps any goto target to ESP32_MAX_TRAVEL_MM (40.0 mm), overwrites any
+        unsent command in `_pending_cmd`, and preempts active motion immediately.
+        """
         cmd_clean = cmd_str.strip()
         if not cmd_clean:
             return
-        with self.lock:
-            self.last_tx_cmd = cmd_clean
-        self.log_line(f"TX > {cmd_clean}")
 
-        # Parse local mirror target immediately so simulation mirrors outgoing commands
         lower = cmd_clean.lower()
+        was_moving = False
         with self.lock:
+            self._advance_estimated_position_locked()
+            was_moving = self.esp32_is_moving
+
             if lower.startswith("goto "):
                 try:
                     val = float(lower.split()[1])
                     val = max(0.0, min(ESP32_MAX_TRAVEL_MM, val))
-                    if abs(val - self.esp32_reported_pos_mm) >= ESP32_DEADBAND_MM:
+                    cmd_clean = f"goto {int(round(val))}"
+                    if abs(val - self.esp32_reported_pos_mm) >= ESP32_DEADBAND_MM or preempt:
                         self.esp32_target_pos_mm = val
-                        self.esp32_is_moving = True
+                        self.esp32_is_moving = abs(val - self.esp32_reported_pos_mm) > 0.5
                 except ValueError:
                     pass
             elif lower == "home":
                 self.esp32_target_pos_mm = 0.0
-                self.esp32_is_moving = True
+                self.esp32_is_moving = True  # Always allow full homing sweep to 0mm
             elif lower == "stop":
                 self.esp32_target_pos_mm = self.esp32_reported_pos_mm
                 self.esp32_is_moving = False
 
-        if self.connected and self.ser is not None:
-            try:
-                self.ser.write((cmd_clean + "\n").encode("utf-8"))
-            except Exception as exc:
-                self.log_line(f"[ERR] Serial write failed: {exc}")
-                self.disconnect()
+            self.last_tx_cmd = cmd_clean
+            self._pending_cmd = (cmd_clean, preempt and was_moving and lower != "stop")
+
+        if preempt and was_moving and lower != "stop":
+            self.log_line(f"PREEMPT > stop + {cmd_clean}")
+        else:
+            self.log_line(f"TX > {cmd_clean}")
+
+        self._start_tx_worker()
+        self._cmd_event.set()
+
+    def _tx_worker_loop(self):
+        while True:
+            self._cmd_event.wait()
+            self._cmd_event.clear()
+
+            with self.lock:
+                item = self._pending_cmd
+                self._pending_cmd = None
+
+            if item is None:
+                continue
+
+            cmd_clean, send_stop_first = item
+            if self.connected and self.ser is not None:
+                try:
+                    self.ser.reset_output_buffer()
+                    if send_stop_first:
+                        self.ser.write(b"stop\n")
+                        self.ser.flush()
+                    self.ser.write((cmd_clean + "\n").encode("utf-8"))
+                    self.ser.flush()
+                except Exception as exc:
+                    self.log_line(f"[ERR] Serial write failed: {exc}")
+                    self.disconnect()
 
     def _read_loop(self):
         while self.connected and self.ser is not None:
@@ -165,20 +234,20 @@ class HardwareBridge:
                 self.log_line(f"RX < {line}")
                 with self.lock:
                     self.last_rx_line = line
-                    # Parse Maker ESP32 v1.8 firmware prints:
-                    # "[STOP] Position: 32 mm" or "Position: 32 mm / 150 mm"
+                    self.last_motion_update_t = time.time()
                     if "Position:" in line:
                         parts = line.split("Position:")[1].strip().split()
                         if parts:
                             try:
                                 pos_val = float(parts[0])
                                 self.esp32_reported_pos_mm = pos_val
-                                self.esp32_target_pos_mm = pos_val
-                                self.esp32_is_moving = False
+                                if "[STOP]" in line:
+                                    if self._pending_cmd is None and not self.esp32_is_moving:
+                                        self.esp32_target_pos_mm = pos_val
+                                    self.esp32_is_moving = False
                             except ValueError:
                                 pass
                     elif line.startswith("[GOTO] Target:"):
-                        # "[GOTO] Target: 32 mm | Travel time: 1706 ms"
                         try:
                             t_str = line.split("Target:")[1].split("mm")[0].strip()
                             self.esp32_target_pos_mm = float(t_str)
@@ -186,14 +255,9 @@ class HardwareBridge:
                         except ValueError:
                             pass
             except Exception:
-                time.sleep(0.05)
+                time.sleep(0.02)
 
     def update_mocap_pose(self, pose_dict):
-        """
-        WIP Ingestion Endpoint for Clipper Motion Capture:
-        Expected payload when mocap integration is finalized:
-          {"x": float, "y": float, "z": float, "nx": float, "ny": float, "nz": float}
-        """
         with self.lock:
             self.mocap_pose.update({
                 "x": float(pose_dict.get("x", self.mocap_pose["x"])),
@@ -209,6 +273,7 @@ class HardwareBridge:
 
     def get_state(self):
         with self.lock:
+            self._advance_estimated_position_locked()
             return {
                 "has_pyserial": HAS_SERIAL,
                 "ports": self.list_ports(),
@@ -216,8 +281,8 @@ class HardwareBridge:
                 "port_name": self.port_name,
                 "last_tx_cmd": self.last_tx_cmd,
                 "last_rx_line": self.last_rx_line,
-                "esp32_reported_pos_mm": self.esp32_reported_pos_mm,
-                "esp32_target_pos_mm": self.esp32_target_pos_mm,
+                "esp32_reported_pos_mm": round(self.esp32_reported_pos_mm, 2),
+                "esp32_target_pos_mm": round(self.esp32_target_pos_mm, 2),
                 "esp32_is_moving": self.esp32_is_moving,
                 "serial_log": list(self.serial_log[-10:]),
                 "mocap_connected": self.mocap_connected,
@@ -338,6 +403,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); border-radius: 4px;
       padding: 1px 5px; margin-left: 5px;
     }
+    .preempt-tag {
+      font-size: 9.5px; font-weight: 800; background: rgba(251, 191, 36, 0.15);
+      color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.4); border-radius: 4px;
+      padding: 1px 5px; margin-left: 5px;
+    }
 
     /* Toggle Switch */
     .toggle-switch { position: relative; display: inline-block; width: 40px; height: 22px; flex-shrink: 0; }
@@ -437,6 +507,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
     .btn-start { background: linear-gradient(135deg, #10b981, #059669); color: #ffffff; }
     .btn-start:hover { filter: brightness(1.08); }
+    .btn-home { background: #0284c7; color: #ffffff; border: 1px solid #38bdf8; }
+    .btn-home:hover { background: #0369a1; }
     .btn-reset { background: #334155; color: #f1f5f9; }
     .btn-reset:hover { background: #475569; }
     .btn-mini {
@@ -498,7 +570,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </head>
 <body>
   <div id="sidebar">
-    <!-- Top UI Switcher -->
     <div class="ui-switcher">
       <button class="ui-tab active" id="tab-consumer">End-User App</button>
       <button class="ui-tab" id="tab-engineer">Engineering / Hardware</button>
@@ -513,8 +584,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       <div class="switch-row">
         <div class="switch-info">
-          <span class="switch-name">Mirror ESP32 Linear Actuator</span>
-          <span class="switch-sub">Syncs shroud stroke to firmware commands (0–60 mm)</span>
+          <span class="switch-name">Mirror ESP32 Linear Actuator <span class="preempt-tag">MAX 40MM</span></span>
+          <span class="switch-sub">Preemptive sync capped at 40 mm to prevent flexing</span>
         </div>
         <label class="toggle-switch">
           <input type="checkbox" id="chk-mirror-actuator">
@@ -544,13 +615,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <input type="file" id="stl-file-input" accept=".stl" style="display:none;" />
     </div>
 
-    <!-- =========================================================
-         1. END-USER FACING INTERFACE
-         ========================================================= -->
+    <!-- 1. END-USER FACING INTERFACE -->
     <div id="consumer-panel" style="display:flex; flex-direction:column; gap:11px;">
       <div class="brand-header">
         <h1>Choose Your Haircut</h1>
-        <p>Select a style preset below. Our 3D head scan automatically configures guard lengths per zone while keeping your face &amp; ears protected.</p>
+        <p>Home the guard before starting, then select a style preset below (capped at 1.55" / 40 mm safe mechanical travel).</p>
       </div>
 
       <div>
@@ -570,8 +639,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-name">Executive Taper</span>
               <span class="preset-badge">Medium</span>
             </div>
-            <div class="preset-desc">Fuller scissor-length top with natural medium sides.</div>
-            <div class="preset-specs">Top 1.75" · Sides 0.75"</div>
+            <div class="preset-desc">Fuller crown length with natural medium sides.</div>
+            <div class="preset-specs">Top 1.50" · Sides 0.75"</div>
           </div>
 
           <div class="preset-card" data-preset="hightight">
@@ -598,16 +667,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Modern</span>
             </div>
             <div class="preset-desc">Longer crown volume paired with tight back &amp; sides.</div>
-            <div class="preset-specs">Top 1.50" · Sides 0.30"</div>
+            <div class="preset-specs">Top 1.40" · Sides 0.30"</div>
           </div>
 
           <div class="preset-card" data-preset="trim">
             <div class="preset-top">
-              <span class="preset-name">Light Maintenance</span>
-              <span class="preset-badge">Long</span>
+              <span class="preset-name">Max Guard Trim</span>
+              <span class="preset-badge">40 mm Max</span>
             </div>
-            <div class="preset-desc">Takes off split ends while keeping natural length.</div>
-            <div class="preset-specs">Top 2.00" · Sides 1.10"</div>
+            <div class="preset-desc">Maximum safe shroud extension on top with tapered sides.</div>
+            <div class="preset-specs">Top 1.55" · Sides 1.00"</div>
           </div>
         </div>
       </div>
@@ -622,34 +691,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="pill"><span>Nape</span><strong id="pill-nape">0.25"</strong></div>
           </div>
           <div style="font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between;">
-            <span>Ear &amp; Face Guard: <b style="color:#34d399;">Auto-Locked (0.00")</b></span>
+            <span>Ear &amp; Face Guard: <b style="color:#34d399;">Auto-Locked (40 mm)</b></span>
             <span id="active-preset-tag" style="color:#38bdf8; font-weight:600;">Preset: Classic Crew</span>
           </div>
         </div>
 
         <button class="drawer-toggle" id="btn-drawer" style="margin-top:7px;">
-          <span>Customize Individual Zone Lengths</span>
+          <span>Customize Individual Zone Lengths (Max 1.55")</span>
           <span id="drawer-arrow">▼</span>
         </button>
         <div class="drawer-content" id="drawer-content">
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#eab308"></span>Top Length</span>
-            <input type="range" id="len-1" min="0.20" max="2.35" step="0.05" value="1.25">
+            <input type="range" id="len-1" min="0.20" max="1.55" step="0.05" value="1.25">
             <span class="val-tag" id="val-1">1.25"</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#22c55e"></span>Left Side</span>
-            <input type="range" id="len-2" min="0.15" max="2.00" step="0.05" value="0.40">
+            <input type="range" id="len-2" min="0.15" max="1.55" step="0.05" value="0.40">
             <span class="val-tag" id="val-2">0.40"</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#3b82f6"></span>Right Side</span>
-            <input type="range" id="len-3" min="0.15" max="2.00" step="0.05" value="0.40">
+            <input type="range" id="len-3" min="0.15" max="1.55" step="0.05" value="0.40">
             <span class="val-tag" id="val-3">0.40"</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#a855f7"></span>Back</span>
-            <input type="range" id="len-4" min="0.15" max="2.00" step="0.05" value="0.40">
+            <input type="range" id="len-4" min="0.15" max="1.55" step="0.05" value="0.40">
             <span class="val-tag" id="val-4">0.40"</span>
           </div>
           <div class="zone-row" style="margin-bottom:0;">
@@ -671,17 +740,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
 
       <div class="btn-row">
-        <button class="action-btn btn-start" id="btn-auto-consumer">▶ Start Guided Haircut</button>
-        <button class="action-btn btn-reset" id="btn-reset-consumer" style="flex:0.45;">Reset</button>
+        <button class="action-btn btn-home" id="btn-home-consumer" style="flex:0.55;" title="Retract actuator to 0 mm zero reference before starting">⌂ Home (0 mm)</button>
+        <button class="action-btn btn-start" id="btn-auto-consumer">▶ Start Guided Cut</button>
+        <button class="action-btn btn-reset" id="btn-reset-consumer" style="flex:0.42;">Reset</button>
       </div>
     </div>
 
-    <!-- =========================================================
-         2. ENGINEERING / HARDWARE & MOCAP INTERFACE
-         ========================================================= -->
+    <!-- 2. ENGINEERING / HARDWARE & MOCAP INTERFACE -->
     <div id="engineer-panel" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
       <div class="card">
-        <h2>Actuator &amp; Shroud Telemetry (MAX_TRAVEL = 60 mm / 3200 ms)</h2>
+        <h2>Actuator &amp; Shroud Telemetry (Safe Cap: 40 mm / 2133 ms)</h2>
         <div class="telemetry-grid">
           <div class="tele-box">
             <div class="tele-title">DETECTED ZONE</div>
@@ -696,13 +764,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="tele-val" id="tele-ext">31.8 mm (1.25")</div>
           </div>
           <div class="tele-box">
-            <div class="tele-title">LAST ESP32 CMD</div>
+            <div class="tele-title">ACTIVE ESP32 CMD</div>
             <div class="tele-val" id="tele-cmd" style="color:#fbbf24;">goto 32</div>
           </div>
         </div>
       </div>
 
-      <!-- ESP32 Serial Connection & Firmware Command Monitor -->
       <div class="card">
         <h2>ESP32 Linear Actuator Link (115200 Baud)</h2>
         <div class="serial-controls">
@@ -713,13 +780,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button class="btn-mini" id="btn-connect-serial">Connect</button>
         </div>
         <div class="serial-controls">
-          <input type="text" id="manual-cmd-input" placeholder="Send cmd: goto 30, home, stop, info..." />
+          <input type="text" id="manual-cmd-input" placeholder="Send cmd: goto 30, goto 40, home, stop, info..." />
           <button class="btn-mini" id="btn-send-cmd">Send</button>
         </div>
-        <div class="serial-box" id="serial-log-box">[INIT] Virtual ESP32 v1.8 ready (60mm / 3200ms)...</div>
+        <div class="serial-controls" style="margin-bottom:6px;">
+          <button class="action-btn btn-home" id="btn-home-eng" style="padding:7px; font-size:11.5px;">⌂ Home Actuator (0 mm Zero)</button>
+          <button class="btn-mini" id="btn-stop-eng" style="background:#7f1d1d; border-color:#ef4444;">STOP</button>
+        </div>
+        <div class="serial-box" id="serial-log-box">[INIT] Preemptive ESP32 bridge ready (40mm max / 2133ms)...</div>
       </div>
 
-      <!-- WIP Clipper Mocap Hook Panel -->
       <div class="card" style="border-color:#581c87;">
         <h2 style="color:#c084fc;">Clipper Motion Capture Hook (WIP Placeholder)</h2>
         <div style="font-size:11px; color:#cbd5e1; line-height:1.4; margin-bottom:6px;">
@@ -753,7 +823,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <input type="checkbox" id="toggle-vacuum" checked>
         </div>
         <div class="toggle-row">
-          <label for="toggle-speed">Firmware Travel Speed (60mm / 3.2s)</label>
+          <label for="toggle-speed">Firmware Travel Speed (40mm / 2.13s)</label>
           <input type="checkbox" id="toggle-speed" checked>
         </div>
         <div class="toggle-row">
@@ -800,20 +870,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     const INITIAL_DATA = __HEAD_DATA_JSON__;
 
-    // Matches Maker ESP32 v1.8 firmware constants:
-    // MAX_TRAVEL_DISTANCE = 60 mm, MAX_TRAVEL_TIME = 3200 ms -> 18.75 mm/s
-    const FW_MAX_TRAVEL_MM = 60.0;
-    const FW_MAX_TRAVEL_MS = 3200.0;
-    const FW_SPEED_MM_PER_SEC = FW_MAX_TRAVEL_MM / (FW_MAX_TRAVEL_MS / 1000.0); // 18.75 mm/s
-    const FW_DEADBAND_MM = 5.0;
+    // Safe mechanical extension limit: 40.0 mm (prevents shroud flexing)
+    const FW_MAX_TRAVEL_MM = 40.0;
+    const FW_SPEED_MM_PER_SEC = 60.0 / 3.2; // 18.75 mm/s
+    const FW_DEADBAND_MM = 1.5;
 
     const HAIRCUT_PRESETS = {
       crew:      { name: "Classic Crew",      top: 1.25, left: 0.40, right: 0.40, back: 0.40, nape: 0.25 },
-      taper:     { name: "Executive Taper",   top: 1.75, left: 0.75, right: 0.75, back: 0.75, nape: 0.35 },
+      taper:     { name: "Executive Taper",   top: 1.50, left: 0.75, right: 0.75, back: 0.75, nape: 0.35 },
       hightight: { name: "High & Tight",      top: 0.75, left: 0.20, right: 0.20, back: 0.20, nape: 0.15 },
       buzz:      { name: "Uniform Buzz",      top: 0.35, left: 0.35, right: 0.35, back: 0.35, nape: 0.25 },
-      crop:      { name: "Textured Crop",     top: 1.50, left: 0.30, right: 0.30, back: 0.30, nape: 0.20 },
-      trim:      { name: "Light Maintenance", top: 2.00, left: 1.10, right: 1.10, back: 1.10, nape: 0.60 },
+      crop:      { name: "Textured Crop",     top: 1.40, left: 0.30, right: 0.30, back: 0.30, nape: 0.20 },
+      trim:      { name: "Max Guard Trim",    top: 1.55, left: 1.00, right: 1.00, back: 1.00, nape: 0.50 },
     };
 
     const ZONE_NAMES = ["NO_CUT", "TOP", "LEFT", "RIGHT", "BACK", "NAPE", "EAR_GUARD"];
@@ -846,12 +914,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     controls.target.set(0, 0, 0);
 
     // =========================================================================
-    // 4-MODE DIGITAL TWIN STATE (Actuator Mirror x Clipper Mocap Mirror)
+    // 4-MODE DIGITAL TWIN STATE (Preemptive Actuator Mirror x Clipper Mocap)
     // =========================================================================
     let mirrorActuator = false;
     let mirrorMocap = false;
-    let lastSentGotoMm = -999;
+    let activeDispatchedTargetMm = -999;
+    let lastDispatchedZoneId = -1;
     let lastCommandText = "goto 32";
+    let pendingFetchController = null;
 
     const chkActuator = document.getElementById('chk-mirror-actuator');
     const chkMocap = document.getElementById('chk-mirror-mocap');
@@ -884,44 +954,75 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     chkActuator.addEventListener('change', () => {
       updateDigitalTwinMode();
       if (mirrorActuator) {
-        lastSentGotoMm = -999; // Force immediate sync of current zone target to ESP32
-        dispatchActuatorCommandForZone(currentDetectedZone);
+        activeDispatchedTargetMm = -999;
+        lastDispatchedZoneId = -1;
+        dispatchActuatorCommandForZone(currentDetectedZone, true);
       }
     });
     chkMocap.addEventListener('change', updateDigitalTwinMode);
     updateDigitalTwinMode();
 
-    // Send outgoing ESP32 command (mirrors Maker ESP32 v1.8 protocol)
-    function sendEsp32Command(cmd) {
+    function sendEsp32Command(cmd, preempt = true) {
       lastCommandText = cmd;
       document.getElementById('tele-cmd').textContent = cmd;
+
+      if (pendingFetchController) {
+        try { pendingFetchController.abort(); } catch (e) {}
+      }
+      pendingFetchController = new AbortController();
+
       fetch('/api/esp32/cmd', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cmd })
+        body: JSON.stringify({ cmd, preempt }),
+        signal: pendingFetchController.signal
       }).catch(() => {});
     }
 
-    function dispatchActuatorCommandForZone(zoneId) {
+    // Home Actuator to 0 mm reference before starting a haircut
+    function triggerHomeActuator() {
+      targetStrokeMm = 0.0;
+      activeDispatchedTargetMm = 0.0;
+      lastDispatchedZoneId = -1;
+      sendEsp32Command("home", true);
+      if (!document.getElementById('toggle-speed').checked) {
+        currentStrokeMm = 0.0;
+        updateTelescopingKinematics(0.0);
+      }
+      updateTelemetry(currentDetectedZone);
+    }
+
+    document.getElementById('btn-home-consumer').addEventListener('click', triggerHomeActuator);
+    document.getElementById('btn-home-eng').addEventListener('click', triggerHomeActuator);
+    document.getElementById('btn-stop-eng').addEventListener('click', () => {
+      targetStrokeMm = currentStrokeMm;
+      sendEsp32Command("stop", false);
+    });
+
+    function dispatchActuatorCommandForZone(zoneId, forceSend = false) {
       let desiredMm = 0.0;
       if (zoneId >= 1 && zoneId <= 5) {
         desiredMm = Math.min(FW_MAX_TRAVEL_MM, getTargetLengthInches(zoneId) * 25.4);
       } else {
-        // In NO_CUT / EAR_GUARD, extend telescoping shroud to full 60mm standoff
+        // In NO_CUT / EAR_GUARD, extend telescoping shroud to safe 40mm max standoff
         desiredMm = FW_MAX_TRAVEL_MM;
       }
 
+      const wasMoving = Math.abs(targetStrokeMm - currentStrokeMm) > 1.0;
       targetStrokeMm = desiredMm;
 
-      // Apply Maker ESP32 v1.8 5.0mm deadband before issuing a new serial goto command
-      if (Math.abs(desiredMm - lastSentGotoMm) >= FW_DEADBAND_MM) {
-        lastSentGotoMm = desiredMm;
-        const roundedMm = Math.round(desiredMm);
+      const roundedMm = Math.round(desiredMm);
+      const prevRoundedMm = Math.round(activeDispatchedTargetMm);
+      const zoneChangedWithDifferentStroke = (zoneId !== lastDispatchedZoneId) && (roundedMm !== prevRoundedMm);
+
+      if (forceSend || zoneChangedWithDifferentStroke || Math.abs(desiredMm - activeDispatchedTargetMm) >= FW_DEADBAND_MM) {
+        activeDispatchedTargetMm = desiredMm;
+        lastDispatchedZoneId = zoneId;
         const cmd = (roundedMm === 0) ? "home" : `goto ${roundedMm}`;
         if (mirrorActuator) {
-          sendEsp32Command(cmd);
+          sendEsp32Command(cmd, wasMoving);
         } else {
-          lastCommandText = `[SIM] ${cmd}`;
+          lastCommandText = wasMoving ? `[PREEMPT] ${cmd}` : `[SIM] ${cmd}`;
           document.getElementById('tele-cmd').textContent = lastCommandText;
         }
       }
@@ -967,13 +1068,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById('btn-send-cmd').addEventListener('click', () => {
       const inp = document.getElementById('manual-cmd-input');
       if (!inp.value.trim()) return;
-      sendEsp32Command(inp.value.trim());
+      sendEsp32Command(inp.value.trim(), true);
       inp.value = "";
     });
 
-    // Poll backend hardware/mocap state at 10 Hz when mirroring is active
+    // Poll backend hardware/mocap state at 10 Hz
     setInterval(async () => {
-      if (!mirrorActuator && !mirrorMocap) return;
       try {
         const res = await fetch('/api/state');
         const st = await res.json();
@@ -984,17 +1084,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           box.scrollTop = box.scrollHeight;
         }
 
-        // If physical ESP32 is connected and reported a position, mirror it into the 3D shroud
         if (mirrorActuator && st.serial_connected) {
-          targetStrokeMm = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, st.esp32_target_pos_mm));
-          if (!st.esp32_is_moving) {
-            currentStrokeMm = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, st.esp32_reported_pos_mm));
+          const hwReported = Math.max(0.0, Math.min(FW_MAX_TRAVEL_MM, st.esp32_reported_pos_mm));
+          if (!st.esp32_is_moving && Math.abs(targetStrokeMm - hwReported) < 1.5) {
+            currentStrokeMm = hwReported;
             updateTelescopingKinematics(currentStrokeMm);
             updateTelemetry(currentDetectedZone);
           }
         }
 
-        // WIP Clipper Mocap Mirroring Stub: applies incoming 6-DOF pose when valid
         if (mirrorMocap && st.mocap_pose) {
           const mp = st.mocap_pose;
           document.getElementById('tele-mocap-xyz').textContent =
@@ -1591,7 +1689,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('pill-nape').textContent = `${p.nape.toFixed(2)}"`;
       document.getElementById('active-preset-tag').textContent = `Preset: ${p.name}`;
 
-      dispatchActuatorCommandForZone(currentDetectedZone);
+      dispatchActuatorCommandForZone(currentDetectedZone, true);
       updateTelemetry(currentDetectedZone);
     }
 
@@ -1717,7 +1815,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       updateTelemetry(currentDetectedZone);
     }
 
-    // Raycasting for Manual Clipper Dragging (disabled when Clipper Mocap Mirror is driving pose)
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let isDraggingClipper = false;
@@ -1764,7 +1861,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       container.classList.remove('dragging');
     });
 
-    // Slider & Toggle Bindings
     for (let z = 1; z <= 5; z++) {
       const slider = document.getElementById(`len-${z}`);
       const label = document.getElementById(`val-${z}`);
@@ -1772,7 +1868,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         label.textContent = `${parseFloat(slider.value).toFixed(2)}"`;
         syncConsumerSummaryFromSliders();
         if (currentDetectedZone === z) {
-          dispatchActuatorCommandForZone(z);
+          dispatchActuatorCommandForZone(z, true);
         }
       });
     }
@@ -1806,7 +1902,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       });
     });
 
-    // Hair-Bounded Guided Haircut Pass (paused if Mocap Mirror is driving clipper)
     let demoRunning = false;
     function runGuidedHaircut() {
       if (demoRunning || guidedCutWaypoints.length === 0 || mirrorMocap) return;
@@ -1855,7 +1950,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const realisticSpeed = document.getElementById('toggle-speed').checked;
       if (Math.abs(targetStrokeMm - currentStrokeMm) > 0.1) {
         if (realisticSpeed) {
-          // Matches Maker ESP32 v1.8 travel velocity: 60mm / 3200ms = 18.75 mm/s
           const maxStep = FW_SPEED_MM_PER_SEC * dt;
           const diff = targetStrokeMm - currentStrokeMm;
           currentStrokeMm += Math.sign(diff) * Math.min(Math.abs(diff), maxStep);
@@ -1915,7 +2009,7 @@ def main():
                 BRIDGE.disconnect()
                 self._send_json({"ok": True})
             elif self.path == "/api/esp32/cmd":
-                BRIDGE.send_command(data.get("cmd", ""))
+                BRIDGE.send_command(data.get("cmd", ""), preempt=bool(data.get("preempt", True)))
                 self._send_json({"ok": True})
             elif self.path == "/api/mocap":
                 BRIDGE.update_mocap_pose(data)
