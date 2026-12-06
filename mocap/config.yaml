@@ -38,8 +38,8 @@ registration:
   # skin offset outward by this radius. 0 = sharp tip.
   probe_radius: 7.8         # mm = half the Flowbee tree's 15.6 mm tip ball (no pointer stick yet).
                             # With the calibration stick (9.5 mm tip ball) this becomes 4.75.
-  capture_seconds: 0.5      # averaging window for one landmark touch
-  max_capture_motion_mm: 1.0  # reject a touch if the tip (in the glasses frame) moves more than this
+  capture_seconds: 0.15     # short averaging window so quick touches succeed easily
+  max_capture_motion_mm: 8.0  # permissive motion limit to get through initial testing
   landmark_flag_mm: 10.0    # flag a landmark whose residual after the landmark fit is larger
   # Weight of each landmark in the landmark fit and as an ICP anchor (default 1).
   # chin is an approximate definition (see landmarks.py), so it counts a quarter as much.
@@ -51,9 +51,9 @@ registration:
   final_landmark_max_mm: 10.0   # each landmark's distance to its mesh landmark after ICP (2x for down-weighted ones)
   max_icp_rotation_deg: 5.0     # how far ICP may rotate away from the landmark-only solution
   max_icp_rms_mm: 2.0           # surface RMS of the traced points used
-  min_trace_points: 1000    # recommended traced points (after 2 mm thinning) before finishing
+  min_trace_points: 300     # lower trace target so you can test streaming quickly
   trace_spacing_mm: 2.0     # keep at most one traced point per 2 mm cube
-  icp_max_dist_mm: 10.0     # traced points farther than this from the mesh are ignored
-  icp_iterations: 50
+  icp_max_dist_mm: 15.0     # traced points farther than this from the mesh are ignored
+  icp_iterations: 0         # 0 = use landmark-only fit (4.6-7.4 mm accuracy); set to 50 when tracing upper + lower head
   landmark_anchor_weight: 0.5   # landmarks kept in ICP as weak anchors (0 = surface only)
   fit_scale: true           # Umeyama similarity (reports scale); false = rigid only

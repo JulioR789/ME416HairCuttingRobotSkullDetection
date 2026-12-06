@@ -4,9 +4,9 @@
     "domain_mm": 300.0,
     "voxel_step_mm": 4.7619,
     "origin_min_mm": [
-      -149.984,
-      -155.233,
-      -211.664
+      -149.986,
+      -153.141,
+      -211.647
     ]
   },
   "index_order": "flat = ix*N*N + iy*N + iz (x fastest-varying last), same as the SDF",
@@ -19,74 +19,74 @@
       "cut": false,
       "length_mm": null,
       "color": "#3c3c3c",
-      "surface_area_cm2": 1188.5
+      "surface_area_cm2": 1238.2
     },
     "TOP": {
       "id": 1,
       "cut": true,
       "length_mm": 25.0,
       "color": "#ffc800",
-      "surface_area_cm2": 291.4
+      "surface_area_cm2": 321.9
     },
     "LEFT": {
       "id": 2,
       "cut": true,
       "length_mm": 12.0,
       "color": "#00c850",
-      "surface_area_cm2": 33.8
+      "surface_area_cm2": 42.2
     },
     "RIGHT": {
       "id": 3,
       "cut": true,
       "length_mm": 12.0,
       "color": "#0096ff",
-      "surface_area_cm2": 34.0
+      "surface_area_cm2": 42.3
     },
     "BACK": {
       "id": 4,
       "cut": true,
       "length_mm": 12.0,
       "color": "#c800c8",
-      "surface_area_cm2": 219.9
+      "surface_area_cm2": 230.4
     },
     "NAPE": {
       "id": 5,
       "cut": true,
       "length_mm": 6.0,
       "color": "#ff3232",
-      "surface_area_cm2": 96.9
+      "surface_area_cm2": 110.0
     },
     "EAR_GUARD": {
       "id": 6,
       "cut": false,
       "length_mm": null,
       "color": "#ffffff",
-      "surface_area_cm2": 17.9
+      "surface_area_cm2": 17.4
     }
   },
   "blend_mm": 15.0,
   "landmarks_mm": {
     "tragus_mid": [
-      -0.0,
-      -4.3,
-      -37.0
+      0.1,
+      -9.9,
+      -39.3
     ],
-    "ear_back_z": -67.6,
+    "ear_back_z": -71.2,
     "nape": [
       0.0,
-      -55.9,
-      -125.7
+      -63.7,
+      -135.5
     ],
     "lobes": [
       [
-        69.7,
-        -25.9,
-        -43.7
+        76.9,
+        -36.3,
+        -46.1
       ],
       [
-        -75.0,
-        -26.1,
-        -48.2
+        -76.9,
+        -36.5,
+        -46.1
       ]
     ]
   }

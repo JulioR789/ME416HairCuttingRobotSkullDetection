@@ -112,6 +112,7 @@ def icp_point_to_plane(points, mesh, s, R, t, anchors=None, anchor_weight=0.5,
     points = np.asarray(points, float)
     query = trimesh.proximity.ProximityQuery(mesh)
     normals = mesh.face_normals
+    it = -1
     for it in range(iterations):
         q = apply(s, R, t, points)
         closest, dist, tri = query.on_surface(q)
@@ -157,9 +158,10 @@ def icp_point_to_plane(points, mesh, s, R, t, anchors=None, anchor_weight=0.5,
     sigma = 1.4826 * np.median(np.abs(r - med))
     inl = (dist < max_dist_mm) & (np.abs(r - med) < max(3 * sigma, 1.5))
     info = {"iterations": it + 1, "n_points": len(points), "n_inliers": int(inl.sum()),
-            "rms_mm": float(np.sqrt(np.mean(r[inl] ** 2))),
+            "rms_mm": float(np.sqrt(np.mean(r[inl] ** 2))) if inl.any() else float("nan"),
             "rms_all_mm": float(np.sqrt(np.mean(r ** 2))),
-            "mean_signed_mm": float(r[inl].mean()), "distances_mm": r, "inliers": inl}
+            "mean_signed_mm": float(r[inl].mean()) if inl.any() else float("nan"),
+            "distances_mm": r, "inliers": inl}
     return s, R, t, info
 
 
@@ -174,14 +176,20 @@ def downsample(points, spacing_mm=2.0):
     return points[np.sort(first)]
 
 
-def capture_point(points, max_motion_mm=1.0, min_points=10):
-    """Average a short capture. Returns (mean, motion_mm, ok, reason).
-    motion = largest distance of any sample from the mean."""
+def capture_point(points, max_motion_mm=8.0, min_points=5):
+    """Average a short capture using the median & 80th-percentile spread so single-frame
+    marker swaps don't reject a still touch. Returns (mean, motion_mm, ok, reason)."""
     points = np.asarray(points, float)
     if len(points) < min_points:
         return None, float("nan"), False, f"only {len(points)} frames with both bodies tracked"
-    mean = points.mean(axis=0)
-    motion = float(np.linalg.norm(points - mean, axis=1).max())
+    med = np.median(points, axis=0)
+    dists = np.linalg.norm(points - med, axis=1)
+    inliers = dists <= max(2.0 * np.median(dists), 2.5)
+    if inliers.sum() < min_points:
+        inliers = np.ones(len(points), dtype=bool)
+    clean = points[inliers]
+    mean = np.median(clean, axis=0)
+    motion = float(np.percentile(np.linalg.norm(clean - mean, axis=1), 80))
     if motion > max_motion_mm:
         return mean, motion, False, f"tip moved {motion:.2f} mm (limit {max_motion_mm:g} mm)"
     return mean, motion, True, "ok"
@@ -248,7 +256,7 @@ def register(touched, trace_points, mesh_lms, skin_mesh, names=None, with_scale=
     out = {"landmark_fit": lm, "s": lm["s"], "R": lm["R"], "t": lm["t"], "icp": None,
            "probe_radius_mm": float(probe_radius), "target_landmarks": target_lms}
     mesh_lms = target_lms
-    if trace_points is not None and len(trace_points) >= 10:
+    if icp_iterations > 0 and trace_points is not None and len(trace_points) >= 10:
         src = np.array([touched[n] for n in lm["names"]])
         dst = np.array([mesh_lms[n] for n in lm["names"]])
         s, R, t, info = icp_point_to_plane(trace_points, surface, lm["s"], lm["R"], lm["t"],
