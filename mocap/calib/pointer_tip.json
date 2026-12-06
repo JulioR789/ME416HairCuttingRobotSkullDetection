@@ -1,0 +1,38 @@
+{
+  "rb_id": 24,
+  "tip_body_mm": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "pivot_world_mm": null,
+  "tip_length_mm": 0.0,
+  "rms_mm": null,
+  "warnings": [],
+  "name": "pointer",
+  "source": "Motive rigid body definition: center of marker 3 of 4 (at the rigid body origin (0.47 mm away): Motive's pivot is on the tip ball) of rigid body 24 'FlowbeeBody'; no pivot calibration",
+  "markers_body_mm": [
+    [
+      59.8186,
+      -56.4041,
+      -50.0231
+    ],
+    [
+      0.0299,
+      -1.2175,
+      -37.9356
+    ],
+    [
+      -0.1982,
+      -0.4114,
+      0.1269
+    ],
+    [
+      13.8618,
+      -45.7913,
+      -1.9197
+    ]
+  ],
+  "timestamp": "2026-12-05T13:46:25",
+  "frame": "Motive rigid-body frame of this body (re-read if the body is re-created or its pivot is moved in Motive)"
+}

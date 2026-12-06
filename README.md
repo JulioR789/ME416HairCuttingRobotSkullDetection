@@ -133,3 +133,12 @@ This project builds upon the **FLAME** (*Faces Learned with an Articulated Model
 }
 ```
 ````[cite: 64]
+
+---
+
+## Motion Capture (`mocap/`)
+
+OptiTrack tools that register this skull mesh to a safety-glasses rigid body and stream the tracked
+Flowbee cutting point into the simulator (`POST /api/mocap`, the "Mirror Clipper Mocap" mode).
+Try it without Motive: run `python simulate_haircut.py`, then `cd mocap && python mocap_to_sim.py --demo`.
+Setup, status and limitations: [`mocap/README.md`](mocap/README.md).

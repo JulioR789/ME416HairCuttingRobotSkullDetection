@@ -1,0 +1,103 @@
+{
+  "timestamp": "2026-12-05T19:05:00",
+  "rigid_body_id": 24,
+  "rigid_body_name": "FlowbeeBody",
+  "connector_body_mm": [
+    41.955,
+    -172.551,
+    -125.581
+  ],
+  "connector_point": "cutting center: user's sketch point 'Sketch 1' on the connector's y=0 (cutting) face, sketch (-57.5, -22) -> part frame (-57.5, 0, -22) mm (on the groove midline, 38 mm above the floor)",
+  "axis_body": [
+    0.06472,
+    -0.99446,
+    0.08281
+  ],
+  "axis_meaning": "outward normal of the cutting face (part -y), pointing away from the tree toward the cutting side; assumed parallel to the telescope (it runs along the floor grooves, part y axis)",
+  "cutting_face_plane_body": {
+    "point_mm": [
+      41.955,
+      -172.551,
+      -125.581
+    ],
+    "normal": [
+      0.06472,
+      -0.99446,
+      0.08281
+    ]
+  },
+  "other_points_body_mm": {
+    "groove_midline_on_cutting_face": [
+      52.145,
+      -168.855,
+      -89.16
+    ],
+    "connector_part_bbox_center": [
+      49.37,
+      -129.916,
+      -102.409
+    ],
+    "cutting_face_bbox_center_(previous_guess)": [
+      51.959,
+      -169.694,
+      -99.096
+    ]
+  },
+  "marker_to_cutting_face_mm": {
+    "A (Motive m4)": 117.4,
+    "B (Motive m1)": 107.7,
+    "C (Motive m3)": 163.8,
+    "D (Motive m2)": 166.2
+  },
+  "marker_to_cutting_face_mm_cad_as_drawn": {
+    "A": 119.6,
+    "B": 108.9,
+    "C": 168.4,
+    "D": 172.0
+  },
+  "cad_source": "Onshape 'Flowbee Marker Tree Design' (doc 861db656ae51dd15f68dcd37), Assembly 1 as placed by the user on 2026-12-05 (TREE planar-mated to the connector's bottom face z=-82.69, back face y=80 and end face x=-5); marker centers = 'REF marker A-D' spheres in Part Studio 1; connector = 'Cut-Extrude30' in Part Studio 'linearactuator connector'",
+  "cad_marker_correction_mm": -6.0,
+  "cad_marker_correction_note": "every CAD ball center moved 6 mm toward the hub along its post: the built balls sit lower than the CAD (screw stickout / 15.6 mm balls). Without it the fit RMS is 4.41 mm.",
+  "marker_match": {
+    "A": "m4",
+    "B": "m1",
+    "C": "m3",
+    "D": "m2"
+  },
+  "fit_residuals_mm": {
+    "A->m4": 0.29,
+    "B->m1": 0.7,
+    "C->m3": 0.37,
+    "D->m2": 0.73
+  },
+  "fit_rms_mm": 0.56,
+  "R_body_from_connector_part": [
+    [
+      -0.961201,
+      -0.064716,
+      -0.268151
+    ],
+    [
+      -0.03982,
+      0.994462,
+      -0.097265
+    ],
+    [
+      0.272961,
+      -0.082813,
+      -0.958454
+    ]
+  ],
+  "t_body_from_connector_part_mm": [
+    -19.213,
+    -176.98,
+    -130.972
+  ],
+  "motive_markers_source": "calib/pointer_tip.json markers_body_mm (read from Motive 2026-12-05T13:46; not re-read live, the laptop was off the lab network)",
+  "note": "Depends on Motive's CURRENT definition of body 24 (pivot on marker 3 = ball C). If the rigid body is re-created, refined or its pivot moved, this file is invalid: re-run the fit. First estimate from CAD; check in the room by touching the cutting face to a known point.",
+  "offset_from_pointer_marker3_body_mm": [
+    42.15,
+    -172.14,
+    -125.71
+  ]
+}
