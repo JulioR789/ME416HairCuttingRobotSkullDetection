@@ -271,6 +271,45 @@ from the landmark-only solution; and the surface RMS is at most `max_icp_rms_mm`
 this, only the landmark fit was checked, so a result whose surface fit had rotated 18 deg
 away from the landmarks was saved (session `reg_20261205_152629`).
 
+### Error view (interactive, `reg_view.py`)
+
+```
+python reg_view.py                                              # newest session with a trace
+python reg_view.py sessions\reg_20261206_133022 --probe-radius 7.8   # Flowbee as pointer
+python reg_view.py --transform calib\T_mesh_glasses.json         # judge a saved transform
+```
+
+Writes `<session>\check\error_view.html` (self-contained, opens in any browser) and opens it:
+
+* **3D view** (rotate/zoom): the skin mesh with every traced point (ball center) colored by
+  its signed distance to the ball-center surface. White = on target, red = outside (gap),
+  blue = inside. Black lines join points more than 2 mm off (`--vec-mm`) to the surface;
+  orange lines join each touched landmark to its mesh target, labelled in mm. Buttons
+  switch between the landmark-only and final solutions.
+* **Histogram** of signed distance for both solutions.
+* **Time plot** of every trace sample's signed distance with the glasses' and pointer's
+  Motive marker error on the same axis, to tell tracking glitches (spikes that line up)
+  from a registration shift/rotation (red on one side, blue on the other) or a steady
+  offset (one colour everywhere: wrong probe radius or scale).
+
+Pass `--probe-radius` matching the pointer used in that session (7.8 Flowbee ball, 4.75 stick).
+It never saves a transform.
+
+### Marker visibility (`mocap_logger.py` + `marker_check.py`)
+
+`mocap_logger.py` also writes `logs\mocap_<time>_markers.csv`: one row per rigid-body
+marker per frame (marker 1..N in Motive's order, visible 0/1, position, residual). Turn on
+Motive > Streaming > **Labeled Markers**. Then
+
+```
+python marker_check.py logs\mocap_<time>.csv --id 23
+```
+
+flags frames with orientation jumps > 5 deg, marker error > 1 mm, or ~180 deg flips, and
+compares which markers were hidden in bad vs good frames. For the glasses (body 23),
+marker 2 hidden lets Motive fit markers 1, 3, 4 with 3 and 4 swapped (a 180 deg flip with
+~0 error), because 1-3 and 1-4 are both ~37.2 mm.
+
 ### Verify
 
 Maps the touched point into the mesh frame. It prints the error to the mesh landmark and

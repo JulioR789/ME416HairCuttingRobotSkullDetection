@@ -3,3 +3,5 @@ scipy
 trimesh
 PyYAML
 matplotlib
+pandas
+plotly
