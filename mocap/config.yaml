@@ -1,0 +1,59 @@
+# haircut_mocap settings. Relative paths are relative to this file.
+
+natnet:
+  server: 172.16.0.27      # Motive PC
+  client: auto             # this laptop's IP; auto = the address that routes to the Motive PC
+                           # (Wi-Fi can hand out a new one, e.g. 172.16.2.55 earlier). A fixed IP also works.
+  multicast: false         # unicast, like mocap_logger.py
+
+# Motive rigid body Streaming IDs (Motive > Properties of the rigid body > Streaming ID).
+# null = not set yet; the tools stop and ask you to set it (or pass --id).
+rigid_bodies:
+  glasses: 23      # safety glasses (head)
+  flowbee: 24      # Flowbee marker tree
+  pointer: 24      # pointer used to touch landmarks: for now the Flowbee body (24), tip = its marker 3 (pivot moved onto it)
+                   # (later: the calibration stick's rigid body ID; see probe_radius below)
+
+paths:
+  calib_dir: calib            # pivot results (<name>_tip.json) and T_mesh_glasses.json
+  sessions_dir: sessions      # raw CSVs recorded by register_mocap.py collect
+  logs_dir: logs              # raw CSVs recorded by pivot_calibrate.py --live
+  skull_repo: ..                # this repo's root (mocap/ lives inside it)
+  boundary_stl: ../output/safe_skull_boundary.stl   # +3 mm scalp offset (cutting boundary)
+  # Landmarks + skin (un-offset) mesh used for registration. `python landmarks.py` writes
+  # these two from the STL (chin landmark approximate). When Julio exports the official
+  # files, point these at registration_landmarks.json and his un-offset skin mesh instead.
+  landmarks: calib/mesh_landmarks.json
+  skin_mesh: calib/skin_mesh_from_stl.stl
+
+pivot:
+  min_spread_deg: 30        # warn if the largest rotation between any two frames is smaller
+  min_second_axis_deg: 15   # warn if almost all rotation is about a single axis
+  outlier_mm: 2.0           # frames with residual > max(outlier_mm, 4 x median) are dropped once
+
+registration:
+  landmark_order: [nose_tip, chin, left_tragus, right_tragus, nape]
+  # Pointer tip shape. The calibrated "tip" is the CENTER of the pointer's tip marker ball, so the
+  # recorded points sit one radius off the skin; registration and verify fit them to the
+  # skin offset outward by this radius. 0 = sharp tip.
+  probe_radius: 7.8         # mm = half the Flowbee tree's 15.6 mm tip ball (no pointer stick yet).
+                            # With the calibration stick (9.5 mm tip ball) this becomes 4.75.
+  capture_seconds: 0.5      # averaging window for one landmark touch
+  max_capture_motion_mm: 1.0  # reject a touch if the tip (in the glasses frame) moves more than this
+  landmark_flag_mm: 10.0    # flag a landmark whose residual after the landmark fit is larger
+  # Weight of each landmark in the landmark fit and as an ICP anchor (default 1).
+  # chin is an approximate definition (see landmarks.py), so it counts a quarter as much.
+  # Set a weight to 0 to ignore that landmark in the fit (its residual is still printed),
+  # or leave it out entirely with --skip chin.
+  landmark_weights: {chin: 0.25}
+  scale_limits: [0.97, 1.03]  # landmark-fit scale outside this -> NOT saved (skull fit scale is wrong)
+  # Checks on the FINAL result (after ICP). A result failing any of these is not saved (unless --force).
+  final_landmark_max_mm: 10.0   # each landmark's distance to its mesh landmark after ICP (2x for down-weighted ones)
+  max_icp_rotation_deg: 5.0     # how far ICP may rotate away from the landmark-only solution
+  max_icp_rms_mm: 2.0           # surface RMS of the traced points used
+  min_trace_points: 1000    # recommended traced points (after 2 mm thinning) before finishing
+  trace_spacing_mm: 2.0     # keep at most one traced point per 2 mm cube
+  icp_max_dist_mm: 10.0     # traced points farther than this from the mesh are ignored
+  icp_iterations: 50
+  landmark_anchor_weight: 0.5   # landmarks kept in ICP as weak anchors (0 = surface only)
+  fit_scale: true           # Umeyama similarity (reports scale); false = rigid only

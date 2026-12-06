@@ -4,3 +4,11 @@
 model/*.task
 .venv/
 .DS_Store
+
+# mocap/: SDK, raw tracking data (people), and per-session calibration stay local
+mocap/vendor/
+mocap/logs/
+mocap/sessions/
+mocap/calib/*
+!mocap/calib/flowbee_connector.json
+!mocap/calib/pointer_tip.json
