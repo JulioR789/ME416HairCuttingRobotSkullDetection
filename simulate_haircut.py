@@ -53,7 +53,7 @@ PORT = 8050
 ESP32_MAX_TRAVEL_MM = 40.0
 ESP32_SPEED_MM_PER_SEC = 60.0 / 3.2  # 18.75 mm/s
 ESP32_MAX_TRAVEL_MS = (ESP32_MAX_TRAVEL_MM / ESP32_SPEED_MM_PER_SEC) * 1000.0  # 2133.3 ms
-ESP32_DEADBAND_MM = 1.5
+ESP32_DEADBAND_MM = 5.0
 
 
 class HardwareBridge:
@@ -505,8 +505,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .zone-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; }
     .zone-label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
     .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
-    input[type="range"] { width: 115px; accent-color: #38bdf8; }
-    .val-tag { width: 50px; text-align: right; font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 600; }
+    input[type="range"] { width: 105px; accent-color: #38bdf8; }
+    .val-tag { width: 72px; text-align: right; font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 600; font-size: 11px; }
 
     .btn-row { display: flex; gap: 7px; flex-wrap: wrap; }
     button.action-btn {
@@ -593,7 +593,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="switch-row">
         <div class="switch-info">
           <span class="switch-name">Mirror Dual ESP32 Actuators <span class="preempt-tag">MAX 40MM</span></span>
-          <span class="switch-sub">Synced M1(4/2)+M2(27/13) with debounced zone transitions</span>
+          <span class="switch-sub">Synced M1(4/2)+M2(27/13) with >=5mm zone separation</span>
         </div>
         <label class="toggle-switch">
           <input type="checkbox" id="chk-mirror-actuator">
@@ -627,7 +627,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div id="consumer-panel" style="display:flex; flex-direction:column; gap:11px;">
       <div class="brand-header">
         <h1>Choose Your Haircut</h1>
-        <p>Home the guard before starting, then select a style preset below (capped at 1.55" / 40 mm safe mechanical travel).</p>
+        <p>Home the guard before starting, then select a style preset below (zones maintain &ge;5 mm goto spacing up to 40 mm).</p>
       </div>
 
       <div>
@@ -638,7 +638,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-name">Classic Crew</span>
               <span class="preset-badge">Popular</span>
             </div>
-            <div class="preset-desc">Neat, textured top with tapered sides &amp; clean nape.</div>
+            <div class="preset-desc">Neat, textured top with stepped sides &amp; clean nape.</div>
             <div class="preset-specs">Top 1.25" · Sides 0.40"</div>
           </div>
 
@@ -648,7 +648,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Medium</span>
             </div>
             <div class="preset-desc">Fuller crown length with natural medium sides.</div>
-            <div class="preset-specs">Top 1.50" · Sides 0.75"</div>
+            <div class="preset-specs">Top 1.50" · Sides 0.80"</div>
           </div>
 
           <div class="preset-card" data-preset="hightight">
@@ -657,7 +657,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Short</span>
             </div>
             <div class="preset-desc">Crisp military-inspired crop with ultra-close fade.</div>
-            <div class="preset-specs">Top 0.75" · Sides 0.20"</div>
+            <div class="preset-specs">Top 0.80" · Sides 0.40"</div>
           </div>
 
           <div class="preset-card" data-preset="buzz">
@@ -665,8 +665,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-name">Uniform Buzz</span>
               <span class="preset-badge">#3 Guard</span>
             </div>
-            <div class="preset-desc">Clean, even single-length cut all around the head.</div>
-            <div class="preset-specs">All Zones 0.35"</div>
+            <div class="preset-desc">Clean, uniform single-length cut across all zones.</div>
+            <div class="preset-specs">All Zones 0.40" (goto 10)</div>
           </div>
 
           <div class="preset-card" data-preset="crop">
@@ -675,7 +675,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Modern</span>
             </div>
             <div class="preset-desc">Longer crown volume paired with tight back &amp; sides.</div>
-            <div class="preset-specs">Top 1.40" · Sides 0.30"</div>
+            <div class="preset-specs">Top 1.40" · Sides 0.40"</div>
           </div>
 
           <div class="preset-card" data-preset="trim">
@@ -695,44 +695,47 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="recipe-pills">
             <div class="pill"><span>Top</span><strong id="pill-top">1.25"</strong></div>
             <div class="pill"><span>Sides</span><strong id="pill-sides">0.40"</strong></div>
-            <div class="pill"><span>Back</span><strong id="pill-back">0.40"</strong></div>
-            <div class="pill"><span>Nape</span><strong id="pill-nape">0.25"</strong></div>
+            <div class="pill"><span>Back</span><strong id="pill-back">0.80"</strong></div>
+            <div class="pill"><span>Nape</span><strong id="pill-nape">0.20"</strong></div>
           </div>
           <div style="font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between;">
-            <span>Ear &amp; Face Guard: <b style="color:#34d399;">Auto-Locked (40 mm)</b></span>
+            <span>Zone Spacing: <b style="color:#34d399;">&ge;5 mm Goto Lock</b></span>
             <span id="active-preset-tag" style="color:#38bdf8; font-weight:600;">Preset: Classic Crew</span>
           </div>
         </div>
 
         <button class="drawer-toggle" id="btn-drawer" style="margin-top:7px;">
-          <span>Customize Individual Zone Lengths (Max 1.55")</span>
+          <span>Customize Zone Lengths (&ge;5 mm Goto Diff)</span>
           <span id="drawer-arrow">▼</span>
         </button>
         <div class="drawer-content" id="drawer-content">
+          <div style="font-size:10px; color:#94a3b8; margin-bottom:7px;">
+            Distinct zone commands must differ by at least <b>5 mm</b> (e.g. <code>goto 12</code> blocks <code>7–17 mm</code>) so the actuator registers separate stops.
+          </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#eab308"></span>Top Length</span>
-            <input type="range" id="len-1" min="0.20" max="1.55" step="0.05" value="1.25">
-            <span class="val-tag" id="val-1">1.25"</span>
+            <input type="range" id="len-1" min="0.20" max="1.55" step="0.01" value="1.26">
+            <span class="val-tag" id="val-1">1.26" (32)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#22c55e"></span>Left Side</span>
-            <input type="range" id="len-2" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-2">0.40"</span>
+            <input type="range" id="len-2" min="0.15" max="1.55" step="0.01" value="0.39">
+            <span class="val-tag" id="val-2">0.39" (10)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#3b82f6"></span>Right Side</span>
-            <input type="range" id="len-3" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-3">0.40"</span>
+            <input type="range" id="len-3" min="0.15" max="1.55" step="0.01" value="0.39">
+            <span class="val-tag" id="val-3">0.39" (10)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#a855f7"></span>Back</span>
-            <input type="range" id="len-4" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-4">0.40"</span>
+            <input type="range" id="len-4" min="0.15" max="1.55" step="0.01" value="0.79">
+            <span class="val-tag" id="val-4">0.79" (20)</span>
           </div>
           <div class="zone-row" style="margin-bottom:0;">
             <span class="zone-label"><span class="swatch" style="background:#ef4444"></span>Neckline Taper</span>
-            <input type="range" id="len-5" min="0.10" max="1.25" step="0.05" value="0.25">
-            <span class="val-tag" id="val-5">0.25"</span>
+            <input type="range" id="len-5" min="0.10" max="1.35" step="0.01" value="0.20">
+            <span class="val-tag" id="val-5">0.20" (5)</span>
           </div>
         </div>
       </div>
@@ -769,7 +772,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </div>
           <div class="tele-box">
             <div class="tele-title">SHROUD STROKE</div>
-            <div class="tele-val" id="tele-ext">31.8 mm (1.25")</div>
+            <div class="tele-val" id="tele-ext">32.0 mm (1.26")</div>
           </div>
           <div class="tele-box">
             <div class="tele-title">ACTIVE ESP32 CMD</div>
@@ -795,7 +798,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button class="action-btn btn-home" id="btn-home-eng" style="padding:7px; font-size:11.5px;">⌂ Home Dual Actuators (0 mm)</button>
           <button class="btn-mini" id="btn-stop-eng" style="background:#7f1d1d; border-color:#ef4444;">STOP</button>
         </div>
-        <div class="serial-box" id="serial-log-box">[INIT] Dual-actuator ESP32 bridge ready (M1[4,2] + M2[27,13] | 40mm max)...</div>
+        <div class="serial-box" id="serial-log-box">[INIT] Dual-actuator ESP32 bridge ready (M1[4,2] + M2[27,13] | >=5mm zone diff)...</div>
       </div>
 
       <div class="card" style="border-color:#581c87;">
@@ -850,7 +853,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div id="viewport">
     <div id="safety-banner">
       <span class="dot-safe" id="safety-dot"></span>
-      <span id="safety-text">Zone: TOP · Guard Set to 1.25"</span>
+      <span id="safety-text">Zone: TOP · Guard Set to 1.26" (goto 32)</span>
     </div>
 
     <div id="floating-bar">
@@ -881,19 +884,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // Safe mechanical extension limit: 40.0 mm (prevents shroud flexing)
     const FW_MAX_TRAVEL_MM = 40.0;
     const FW_SPEED_MM_PER_SEC = 60.0 / 3.2; // 18.75 mm/s
-    const FW_DEADBAND_MM = 1.5;
+    const FW_DEADBAND_MM = 5.0;
+
+    // Minimum required separation between distinct zone goto commands (in mm).
+    // If one zone is at goto 12, no other distinct zone can sit in 8..16 (must be <=7 or >=17).
+    const MIN_ZONE_GOTO_DIFF_MM = 5;
 
     // Anti-bounce zone hysteresis & dwell filtering
     const ZONE_HYSTERESIS_MM = 5.0; // New zone must be >= 5 mm closer than current zone
     const ZONE_DWELL_MS = 160;      // Candidate zone must stay stable for 160 ms before switching
 
+    // All presets use integer goto targets separated by >= 5 mm (or exact equality)
     const HAIRCUT_PRESETS = {
-      crew:      { name: "Classic Crew",      top: 1.25, left: 0.40, right: 0.40, back: 0.40, nape: 0.25 },
-      taper:     { name: "Executive Taper",   top: 1.50, left: 0.75, right: 0.75, back: 0.75, nape: 0.35 },
-      hightight: { name: "High & Tight",      top: 0.75, left: 0.20, right: 0.20, back: 0.20, nape: 0.15 },
-      buzz:      { name: "Uniform Buzz",      top: 0.35, left: 0.35, right: 0.35, back: 0.35, nape: 0.25 },
-      crop:      { name: "Textured Crop",     top: 1.40, left: 0.30, right: 0.30, back: 0.30, nape: 0.20 },
-      trim:      { name: "Max Guard Trim",    top: 1.55, left: 1.00, right: 1.00, back: 1.00, nape: 0.50 },
+      crew:      { name: "Classic Crew",      top: 32 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 20 / 25.4, nape:  5 / 25.4 },
+      taper:     { name: "Executive Taper",   top: 35 / 25.4, left: 20 / 25.4, right: 20 / 25.4, back: 25 / 25.4, nape: 10 / 25.4 },
+      hightight: { name: "High & Tight",      top: 20 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 10 / 25.4, nape:  5 / 25.4 },
+      buzz:      { name: "Uniform Buzz",      top: 10 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 10 / 25.4, nape: 10 / 25.4 },
+      crop:      { name: "Textured Crop",     top: 35 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 15 / 25.4, nape:  5 / 25.4 },
+      trim:      { name: "Max Guard Trim",    top: 35 / 25.4, left: 25 / 25.4, right: 25 / 25.4, back: 25 / 25.4, nape: 15 / 25.4 },
     };
 
     const ZONE_NAMES = ["NO_CUT", "TOP", "LEFT", "RIGHT", "BACK", "NAPE", "EAR_GUARD"];
@@ -1018,7 +1026,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function dispatchActuatorCommandForZone(zoneId, forceSend = false) {
       let desiredMm = 0.0;
       if (zoneId >= 1 && zoneId <= 5) {
-        desiredMm = Math.min(FW_MAX_TRAVEL_MM, getTargetLengthInches(zoneId) * 25.4);
+        desiredMm = Math.min(FW_MAX_TRAVEL_MM, Math.round(getTargetLengthInches(zoneId) * 25.4));
       } else {
         desiredMm = FW_MAX_TRAVEL_MM;
       }
@@ -1448,8 +1456,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // Hair & Clipper State
     let clipperPos = new THREE.Vector3(0, 95, 20);
     let clipperNormal = new THREE.Vector3(0, 1, 0.2).normalize();
-    let currentStrokeMm = 31.75;
-    let targetStrokeMm = 31.75;
+    let currentStrokeMm = 32.0;
+    let targetStrokeMm = 32.0;
     let currentDetectedZone = 1;
 
     function resetAllHair() {
@@ -1693,6 +1701,78 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return 0.0;
     }
 
+    // Enforce that every zone's goto <mm> command differs by at least MIN_ZONE_GOTO_DIFF_MM (5 mm)
+    // from all other zones (unless intentionally identical, i.e. diff === 0).
+    // Note: NO_CUT / EAR_GUARD uses goto 40, so cutting zones are capped at 35 mm (40 - 5 = 35)
+    // to preserve >= 5 mm separation from the 40 mm lockout position as well.
+    function enforceMinimumZoneGotoSeparation(changedZoneId) {
+      const MAX_CUT_GOTO_MM = 35; // 40 mm lockout - 5 mm min diff
+      const MIN_CUT_GOTO_MM = 5;
+
+      const zoneMm = {};
+      for (let z = 1; z <= 5; z++) {
+        const rawMm = Math.round(parseFloat(document.getElementById(`len-${z}`).value) * 25.4);
+        zoneMm[z] = Math.max(MIN_CUT_GOTO_MM, Math.min(MAX_CUT_GOTO_MM, rawMm));
+      }
+
+      const anchorMm = zoneMm[changedZoneId];
+
+      // Adjust any other zone whose goto command falls within 1..4 mm of anchorMm
+      for (let z = 1; z <= 5; z++) {
+        if (z === changedZoneId) continue;
+        const diff = zoneMm[z] - anchorMm;
+        if (diff !== 0 && Math.abs(diff) < MIN_ZONE_GOTO_DIFF_MM) {
+          // Push outside [anchorMm - 4, anchorMm + 4] in the direction it was already offset
+          let candidate = diff > 0
+            ? anchorMm + MIN_ZONE_GOTO_DIFF_MM
+            : anchorMm - MIN_ZONE_GOTO_DIFF_MM;
+
+          if (candidate > MAX_CUT_GOTO_MM) candidate = anchorMm - MIN_ZONE_GOTO_DIFF_MM;
+          if (candidate < MIN_CUT_GOTO_MM) candidate = anchorMm + MIN_ZONE_GOTO_DIFF_MM;
+          zoneMm[z] = Math.max(MIN_CUT_GOTO_MM, Math.min(MAX_CUT_GOTO_MM, candidate));
+        }
+      }
+
+      // Second pass: ensure no two non-anchor zones ended up 1..4 mm apart from each other
+      const order = [changedZoneId, 1, 2, 3, 4, 5].filter((v, idx, arr) => arr.indexOf(v) === idx);
+      for (let i = 1; i < order.length; i++) {
+        const z = order[i];
+        let val = zoneMm[z];
+        let valid = false;
+        // Search outward from val (0, +1, -1, +2, -2, ...) for nearest valid goto mm
+        for (let step = 0; step <= MAX_CUT_GOTO_MM; step++) {
+          const offsets = step === 0 ? [0] : [step, -step];
+          for (const off of offsets) {
+            const test = val + off;
+            if (test < MIN_CUT_GOTO_MM || test > MAX_CUT_GOTO_MM) continue;
+            let conflict = false;
+            for (let j = 0; j < i; j++) {
+              const prevVal = zoneMm[order[j]];
+              if (test !== prevVal && Math.abs(test - prevVal) < MIN_ZONE_GOTO_DIFF_MM) {
+                conflict = true;
+                break;
+              }
+            }
+            if (!conflict) {
+              zoneMm[z] = test;
+              valid = true;
+              break;
+            }
+          }
+          if (valid) break;
+        }
+      }
+
+      // Write quantized, conflict-free values back to sliders and labels
+      for (let z = 1; z <= 5; z++) {
+        const inches = zoneMm[z] / 25.4;
+        const slider = document.getElementById(`len-${z}`);
+        const label = document.getElementById(`val-${z}`);
+        slider.value = inches.toFixed(2);
+        label.textContent = `${inches.toFixed(2)}" (${zoneMm[z]})`;
+      }
+    }
+
     function applyPreset(presetKey) {
       const p = HAIRCUT_PRESETS[presetKey];
       if (!p) return;
@@ -1704,16 +1784,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const map = { 1: p.top, 2: p.left, 3: p.right, 4: p.back, 5: p.nape };
       for (let z = 1; z <= 5; z++) {
         const slider = document.getElementById(`len-${z}`);
-        const label = document.getElementById(`val-${z}`);
         slider.value = map[z].toFixed(2);
-        label.textContent = `${map[z].toFixed(2)}"`;
       }
+      enforceMinimumZoneGotoSeparation(1);
+      syncConsumerSummaryFromSliders(true);
 
-      document.getElementById('pill-top').textContent = `${p.top.toFixed(2)}"`;
-      document.getElementById('pill-sides').textContent = `${p.left.toFixed(2)}"`;
-      document.getElementById('pill-back').textContent = `${p.back.toFixed(2)}"`;
-      document.getElementById('pill-nape').textContent = `${p.nape.toFixed(2)}"`;
       document.getElementById('active-preset-tag').textContent = `Preset: ${p.name}`;
+      if (activeCard) activeCard.classList.add('selected');
 
       dispatchActuatorCommandForZone(currentDetectedZone, true);
       updateTelemetry(currentDetectedZone);
@@ -1723,7 +1800,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       card.addEventListener('click', () => applyPreset(card.dataset.preset));
     });
 
-    function syncConsumerSummaryFromSliders() {
+    function syncConsumerSummaryFromSliders(keepPresetSelection = false) {
       const t = parseFloat(document.getElementById('len-1').value).toFixed(2);
       const l = parseFloat(document.getElementById('len-2').value).toFixed(2);
       const r = parseFloat(document.getElementById('len-3').value).toFixed(2);
@@ -1734,8 +1811,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('pill-sides').textContent = (l === r) ? `${l}"` : `${l}" / ${r}"`;
       document.getElementById('pill-back').textContent = `${b}"`;
       document.getElementById('pill-nape').textContent = `${n}"`;
-      document.getElementById('active-preset-tag').textContent = "Preset: Custom Fit";
-      document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+      if (!keepPresetSelection) {
+        document.getElementById('active-preset-tag').textContent = "Preset: Custom Fit";
+        document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+      }
     }
 
     function updateTelemetry(zoneId) {
@@ -1754,13 +1833,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       if (zoneId >= 1 && zoneId <= 5) {
         const isMoving = Math.abs(targetStrokeMm - currentStrokeMm) > 1.0;
+        const gotoVal = Math.round(getTargetLengthInches(zoneId) * 25.4);
         teleState.textContent = isMoving ? "DUAL ACTUATING..." : "BLADE ACTIVE";
         teleState.className = isMoving ? "tele-val badge-move" : "tele-val badge-safe";
         statusHalo.material.color.setHex(0x10b981);
         matBlade.emissive.setHex(0x0284c7);
 
         safetyDot.className = "dot-safe";
-        safetyText.textContent = `Cutting ${zName} · Dual Guard: ${getTargetLengthInches(zoneId).toFixed(2)}"`;
+        safetyText.textContent = `Cutting ${zName} · Dual Guard: ${getTargetLengthInches(zoneId).toFixed(2)}" (goto ${gotoVal})`;
       } else {
         teleState.textContent = "NO-CUT LOCKOUT";
         teleState.className = "tele-val badge-stop";
@@ -1768,7 +1848,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         matBlade.emissive.setHex(0x000000);
 
         safetyDot.className = "dot-stop";
-        safetyText.textContent = `Safety Pause (${zName}) · Blades Off & Dual Guard Extended`;
+        safetyText.textContent = `Safety Pause (${zName}) · Blades Off & Dual Guard Extended (goto 40)`;
       }
 
       let trimmedCount = 0;
@@ -1936,13 +2016,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     for (let z = 1; z <= 5; z++) {
       const slider = document.getElementById(`len-${z}`);
-      const label = document.getElementById(`val-${z}`);
       slider.addEventListener('input', () => {
-        label.textContent = `${parseFloat(slider.value).toFixed(2)}"`;
-        syncConsumerSummaryFromSliders();
-        if (currentDetectedZone === z) {
-          dispatchActuatorCommandForZone(z, true);
-        }
+        enforceMinimumZoneGotoSeparation(z);
+        syncConsumerSummaryFromSliders(false);
+        dispatchActuatorCommandForZone(currentDetectedZone, true);
+        updateTelemetry(currentDetectedZone);
       });
     }
 
