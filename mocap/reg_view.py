@@ -1,7 +1,7 @@
 """Interactive 3D view of a registration session's error: collected points vs the head mesh.
 
     python reg_view.py                                   # newest session with a trace
-    python reg_view.py sessions\\reg_20261206_133022 --probe-radius 7.8
+    python reg_view.py sessions\\reg_20261206_133022   # probe radius: from the session / its pointer tool
     python reg_view.py --transform calib\\T_mesh_glasses.json   # judge a saved transform instead
 
 Writes <session>/check/error_view.html (self-contained, opens in any browser) and opens it.
@@ -114,6 +114,8 @@ def compute(session_dir, cfg, probe_r, transform=None, skip=()):
     names = [n for n in rc["landmark_order"] if n not in skip and n in touched]
     tip = np.asarray(sess["tip_body_mm"], float)
     weights = rc.get("landmark_weights") or {}
+    if probe_r is None:
+        probe_r = rm.probe_radius(cfg, sess)
 
     sols = []
     if transform:
@@ -148,7 +150,7 @@ def compute(session_dir, cfg, probe_r, transform=None, skip=()):
         if full is not None:
             st["d_full"], _ = signed(reg.apply(s, R, t, full["pts"]), surf)
         stats.append(st)
-    return dict(skin=skin, stats=stats, full=full, names=names, weights=weights, sess=sess,
+    return dict(skin=skin, stats=stats, full=full, names=names, weights=weights, sess=sess, probe_r=probe_r,
                 n_trace_samples=0 if full is None else len(full["t"]))
 
 
@@ -417,16 +419,18 @@ a good fit. A peak off-centre is a steady offset; two humps usually mean a shift
 </div></body></html>"""
 
 
-def build(session_dir, cfg, probe_r, transform=None, vec_mm=2.0, skip=()):
+def build(session_dir, cfg, probe_r=None, transform=None, vec_mm=2.0, skip=()):
+    """probe_r None = the session's own probe radius (see register_mocap.probe_radius)."""
     data = compute(session_dir, cfg, probe_r, transform, skip)
-    return page(data, session_dir, probe_r, cfg, vec_mm), data["stats"]
+    return page(data, session_dir, data["probe_r"], cfg, vec_mm), data["stats"]
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("session", nargs="?", help="session folder (default: newest with a trace)")
     ap.add_argument("--config", default=io.DEFAULT_CONFIG)
-    ap.add_argument("--probe-radius", type=float, help="mm (default: config registration.probe_radius)")
+    ap.add_argument("--probe-radius", type=float,
+                    help="mm (default: the radius stored in the session, else the pointer tool's in config.yaml)")
     ap.add_argument("--transform", help="show a saved T_mesh_glasses JSON instead of solving")
     ap.add_argument("--skip", action="append", default=[], help="landmark to leave out (repeatable)")
     ap.add_argument("--vec-mm", type=float, default=2.0, help="draw error vectors for |d| above this")
@@ -435,8 +439,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     cfg = io.load_config(a.config)
     sdir = a.session or latest_session(cfg)
-    r = rm.probe_radius(cfg) if a.probe_radius is None else a.probe_radius
-    html, stats = build(sdir, cfg, r, a.transform, a.vec_mm, tuple(a.skip))
+    html, stats = build(sdir, cfg, a.probe_radius, a.transform, a.vec_mm, tuple(a.skip))
     out = a.out or os.path.join(sdir, "check", "error_view.html")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:

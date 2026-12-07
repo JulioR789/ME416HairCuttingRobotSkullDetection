@@ -11,8 +11,23 @@ natnet:
 rigid_bodies:
   glasses: 23      # safety glasses (head)
   flowbee: 24      # Flowbee marker tree
-  pointer: 24      # pointer used to touch landmarks: for now the Flowbee body (24), tip = its marker 3 (pivot moved onto it)
-                   # (later: the calibration stick's rigid body ID; see probe_radius below)
+  stick: null      # calibration stick (not built yet): its Streaming ID once it exists in Motive
+  pointer: flowbee # body used to touch landmarks: an entry above (flowbee, later stick) or a Streaming ID
+
+# Pointer tools: the probe (tip ball) radius and tip of each body that can be the pointer.
+# The pointer's entry is used by register_mocap.py collect/verify, and every new session stores
+# the radius it was recorded with; old sessions are matched to a tool by their pointer's ID.
+pointer_tools:
+  flowbee:
+    motive_name: FlowbeeBody
+    probe_radius_mm: 7.8       # 15.6 mm tip ball
+    tip_file: calib/pointer_tip.json   # marker 3 = body origin (pivot moved onto the tip ball)
+    tip_at_origin: true
+  stick:
+    motive_name: null          # the stick's rigid body name in Motive (checked when collect starts)
+    probe_radius_mm: 4.65      # tip marker, 9.3 mm diameter
+    tip_file: calib/stick_tip.json
+    tip_at_origin: true        # Motive's pivot set on the tip marker, so the tip = body origin
 
 paths:
   calib_dir: calib            # pivot results (<name>_tip.json) and T_mesh_glasses.json
@@ -36,8 +51,7 @@ registration:
   # Pointer tip shape. The calibrated "tip" is the CENTER of the pointer's tip marker ball, so the
   # recorded points sit one radius off the skin; registration and verify fit them to the
   # skin offset outward by this radius. 0 = sharp tip.
-  probe_radius: 7.8         # mm = half the Flowbee tree's 15.6 mm tip ball (no pointer stick yet).
-                            # With the calibration stick (9.5 mm tip ball) this becomes 4.75.
+  probe_radius: null        # mm. null = from pointer_tools (Flowbee 7.8, stick 4.65); a number overrides it
   capture_seconds: 0.5      # averaging window for one landmark touch
   max_capture_motion_mm: 1.0  # reject a touch if the tip (in the glasses frame) moves more than this
   landmark_flag_mm: 10.0    # flag a landmark whose residual after the landmark fit is larger

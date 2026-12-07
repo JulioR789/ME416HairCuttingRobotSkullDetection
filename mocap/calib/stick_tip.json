@@ -1,0 +1,10 @@
+{
+  "rb_id": null,
+  "tip_body_mm": [0.0, 0.0, 0.0],
+  "pivot_world_mm": null,
+  "tip_length_mm": 0.0,
+  "rms_mm": null,
+  "warnings": ["Provisional, written by hand: the stick's Motive pivot is to be set on its 9.3 mm tip marker, so the tip is the body origin. Replace with: python pivot_calibrate.py --name stick --from-motive"],
+  "name": "stick",
+  "source": "Rigid body origin = center of the tip marker (pivot set on it in Motive); no pivot calibration"
+}

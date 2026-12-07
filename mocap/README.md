@@ -6,10 +6,12 @@ and stream the Flowbee's cutting point into the simulator (`../simulate_haircut.
 
 ## Status (read first)
 
-* **No pointer stick yet.** The Flowbee marker tree (rigid body 24) is used as the pointer, with its
-  tip on marker 3 and `registration.probe_radius: 7.8` (half its 15.6 mm ball). A dedicated
-  calibration stick (9.5 mm tip ball) is being printed; when it arrives only `config.yaml`
-  changes (`rigid_bodies.pointer` -> the stick's ID, `probe_radius` -> 4.75).
+* **No pointer stick yet.** The Flowbee marker tree (rigid body 24) is the pointer
+  (`rigid_bodies: pointer: flowbee`), tip on marker 3, 15.6 mm ball (radius 7.8). The calibration
+  stick (9.3 mm tip marker, radius 4.65, Motive pivot on the tip marker) is set up in
+  `pointer_tools: stick`. When its rigid body exists: set `rigid_bodies: stick:` to its Streaming
+  ID, `pointer_tools: stick: motive_name:` to its Motive name, and `pointer: stick`. The probe
+  radius follows the pointer automatically and is stored in each session.
 * **Registration is provisional.** With the Flowbee as the pointer its markers sit next to the
   glasses' markers and Motive confused them; the last registration failed its quality checks.
   Treat any skull <-> glasses alignment made with the Flowbee as approximate.
@@ -165,11 +167,15 @@ Needs `calib\pointer_tip.json` (step 1) and the files from step 2.
 **Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (12.7 mm,
 radius 6.35 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
 cup or countersink rather than a sharp dimple. The recorded points then sit one radius off
-the skin. Set `registration.probe_radius` in `config.yaml` (default 6.35; **0** for a sharp
-tip). `solve`, `collect` and `verify` then fit the ball centers to the skin mesh offset
-outward along its normals by the radius, both for the landmarks and for ICP. The offset is
-scale x radius in the mesh frame. The radius is saved in `T_mesh_glasses.json`, and
-`verify` warns if the config's radius differs. `verify` reports the gap between the ball
+the skin. The radius is `probe_radius_mm` of the pointer's entry under `pointer_tools:` in
+`config.yaml` (**0** for a sharp tip); `registration.probe_radius`, if set to a number,
+overrides it. `collect` stores the radius in `session.json`, so `solve`, `check` and
+`reg_view.py` replay each session with the radius it was recorded with (older sessions are
+matched to a tool by their pointer's Streaming ID). The ball centers are fitted to the skin
+mesh offset outward along its normals by the radius, both for the landmarks and for ICP. The
+offset is scale x radius in the mesh frame. The radius is saved in `T_mesh_glasses.json`.
+`collect` also checks the pointer's Motive name and, for `tip_at_origin` tools, that a marker
+sits at the body origin. `verify` reports the gap between the ball
 surface and the skin (0 = resting on it).
 - In skin folds tighter than the ball (inside the ear, beside the nostrils) the ball can't
   reach the surface; ICP's outlier rejection drops those points, but trace on smooth,
@@ -275,7 +281,7 @@ away from the landmarks was saved (session `reg_20261205_152629`).
 
 ```
 python reg_view.py                                              # newest session with a trace
-python reg_view.py sessions\reg_20261206_133022 --probe-radius 7.8   # Flowbee as pointer
+python reg_view.py sessions\reg_20261206_133022                    # radius from the session
 python reg_view.py --transform calib\T_mesh_glasses.json         # judge a saved transform
 ```
 
@@ -292,7 +298,7 @@ Writes `<session>\check\error_view.html` (self-contained, opens in any browser) 
   from a registration shift/rotation (red on one side, blue on the other) or a steady
   offset (one colour everywhere: wrong probe radius or scale).
 
-Pass `--probe-radius` matching the pointer used in that session (7.8 Flowbee ball, 4.75 stick).
+The probe radius comes from the session (or its pointer tool); `--probe-radius` overrides it.
 It never saves a transform.
 
 ### Marker visibility (`mocap_logger.py` + `marker_check.py`)
