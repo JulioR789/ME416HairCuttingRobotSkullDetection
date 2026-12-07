@@ -282,7 +282,7 @@ def fig_time(data):
                                marker=dict(size=4, color=np.clip(dd, -CLIP, CLIP), colorscale=DIVERGING,
                                            cmin=-CLIP, cmax=CLIP)), row=1, col=1)
     tg, g, p = _gaps(t, full["g_err"], full["p_err"])
-    for y, name, col in ((g, "glasses (23)", C["s1"]), (p, f"pointer ({data['sess']['pointer_id']})", C["s2"])):
+    for y, name, col in ((g, f"glasses ({data['sess']['glasses_id']})", C["s1"]), (p, f"pointer ({data['sess']['pointer_id']})", C["s2"])):
         fig.add_trace(go.Scatter(x=tg, y=y, mode="lines", name=name, line=dict(color=col, width=2),
                                  hovertemplate="t %{x:.2f} s<br>%{y:.2f} mm<extra>" + name + "</extra>"),
                       row=2, col=1)

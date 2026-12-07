@@ -48,3 +48,19 @@ def test_probe_radius_order(tmp_path):
     assert rm.probe_radius(cfg, {"pointer_id": 24, "probe_radius_mm": 5.0}) == 5.0   # stored in session
     assert rm.probe_radius(_cfg(tmp_path, stick=31, override=0.0), {"pointer_id": 24}) == 0.0  # override
     assert rm.probe_radius(cfg, {"pointer_id": 99}) == 4.65               # unknown: configured pointer
+
+
+def test_stale_tip_file_stops_collect(monkeypatch):
+    """A tip file made from a different marker layout (pivot moved / body re-made) must stop collect."""
+    import numpy as np
+    import natnet_live
+    layout = [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.12, 0.0]]           # metres, as Motive sends
+    monkeypatch.setattr(natnet_live, "request_rigid_body_descriptions",
+                        lambda live: {23: {"name": "CalibrationStick", "markers_m": layout}})
+    tool = {"name": "stick", "motive_name": "CalibrationStick"}
+    same = {"markers_body_mm": (np.array(layout) * 1000).tolist()}
+    rm.check_pointer_body(None, 23, tool, same)                                 # matches: no error
+    moved = {"markers_body_mm": (np.array(layout) * 1000 + [5.0, 0, 0]).tolist()}
+    with pytest.raises(SystemExit) as e:
+        rm.check_pointer_body(None, 23, tool, moved)
+    assert "pivot_calibrate.py --name stick --from-motive" in str(e.value.code)

@@ -16,7 +16,7 @@ Stop any time with Ctrl+C. The CSV goes to logs\\mocap_YYYYmmdd_HHMMSS.csv.
 Per-marker data goes next to it in logs\\mocap_YYYYmmdd_HHMMSS_markers.csv: one row per
 rigid-body marker per frame (marker number 1..N in Motive's definition order, visible 0/1,
 position, residual mm). Needs Motive > Streaming > "Labeled Markers" on. --no-markers skips it.
-Check it afterwards with:  python marker_check.py logs\\mocap_YYYYmmdd_HHMMSS.csv --id 23
+Check it afterwards with:  python marker_check.py logs\\mocap_YYYYmmdd_HHMMSS.csv   (glasses by default; --id N for another body)
 """
 import argparse
 import csv

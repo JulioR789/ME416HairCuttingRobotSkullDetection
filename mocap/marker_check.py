@@ -1,7 +1,7 @@
 """Explain a rigid body's bad frames from a mocap_logger.py recording.
 
-    python marker_check.py logs\\mocap_20261206_101500.csv --id 23
-    python marker_check.py logs\\mocap_20261206_101500.csv --id 23 --list 40
+    python marker_check.py logs\\mocap_20261206_101500.csv            # the glasses (config.yaml)
+    python marker_check.py logs\\mocap_20261206_101500.csv --id 23 --list 40   # another body
 
 Reads the pose CSV and its *_markers.csv companion. Bad frames are:
   jump   orientation changes more than --jump-deg between consecutive tracked frames
@@ -13,7 +13,7 @@ occluded, or missing from the frame, counts as hidden), then summarises:
   * how often each marker is hidden in bad vs good frames,
   * per-marker residual in bad frames with all markers visible (a steady offset shows up
     there: all markers seen, error still high, usually one marker carrying most of it).
-For body 23 (SafetyGlasses): with marker 2 hidden, markers 1, 3, 4 form an isosceles
+For the glasses (SafetyGlasses; Streaming ID 23 until 2026-12-07, now 30), as defined then: with marker 2 hidden, markers 1, 3, 4 form an isosceles
 triangle (1-3 = 37.19, 1-4 = 37.22 mm), so Motive can fit it with 3 and 4 swapped: a ~180 deg
 flip with near-zero error. Frames whose orientation is >90 deg from the recent median are
 listed as flips.
@@ -142,12 +142,16 @@ def report(t, resid, n_markers, list_n=20, suspect=2, out=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("pose_csv")
-    ap.add_argument("--id", type=int, default=23)
+    ap.add_argument("--id", type=int, help="rigid body (default: the glasses in config.yaml)")
+    ap.add_argument("--config", default=None)
     ap.add_argument("--jump-deg", type=float, default=5.0)
     ap.add_argument("--err-mm", type=float, default=1.0)
     ap.add_argument("--suspect", type=int, default=2, help="marker whose occlusion is tested (default 2)")
     ap.add_argument("--list", type=int, default=20, help="bad frames to list")
     a = ap.parse_args(argv)
+    if a.id is None:
+        import mocap_io as io
+        a.id = io.rb_id(io.load_config(a.config or io.DEFAULT_CONFIG), "glasses")
     d, m = load(a.pose_csv, a.id)
     t, resid, n = analyse(d, m, a.jump_deg, a.err_mm)
     report(t, resid, n, a.list, a.suspect)

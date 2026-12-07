@@ -1,10 +1,43 @@
 {
-  "rb_id": null,
-  "tip_body_mm": [0.0, 0.0, 0.0],
+  "rb_id": 23,
+  "tip_body_mm": [
+    161.4656,
+    -64.9824,
+    -1.9217
+  ],
   "pivot_world_mm": null,
-  "tip_length_mm": 0.0,
+  "tip_length_mm": 174.0619,
   "rms_mm": null,
-  "warnings": ["Provisional, written by hand: the stick's Motive pivot is to be set on its 9.3 mm tip marker, so the tip is the body origin. Replace with: python pivot_calibrate.py --name stick --from-motive"],
+  "warnings": [],
   "name": "stick",
-  "source": "Rigid body origin = center of the tip marker (pivot set on it in Motive); no pivot calibration"
+  "source": "Motive rigid body definition: center of marker 5 of 5 (farthest from the origin) of rigid body 23 'CalibrationStick'; no pivot calibration",
+  "markers_body_mm": [
+    [
+      -95.9242,
+      15.6729,
+      48.8008
+    ],
+    [
+      -71.2919,
+      38.8361,
+      -65.0778
+    ],
+    [
+      11.4252,
+      40.0099,
+      41.3419
+    ],
+    [
+      -5.6747,
+      -29.537,
+      -23.1429
+    ],
+    [
+      161.4656,
+      -64.9824,
+      -1.9217
+    ]
+  ],
+  "timestamp": "2026-12-07T17:38:00",
+  "frame": "Motive rigid-body frame of this body (re-read if the body is re-created or its pivot is moved in Motive)"
 }

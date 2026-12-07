@@ -15,7 +15,8 @@ and stream the Flowbee's cutting point into the simulator (`../simulate_haircut.
 * **Registration is provisional.** With the Flowbee as the pointer its markers sit next to the
   glasses' markers and Motive confused them; the last registration failed its quality checks.
   Treat any skull <-> glasses alignment made with the Flowbee as approximate.
-* The glasses body (23) has two nearly equal marker distances (1-3 = 37.19, 1-4 = 37.22 mm),
+* The glasses body (SafetyGlasses, Streaming ID 30; 23 before 2026-12-07) still has two nearly equal
+  marker distances (now 1-2 = 36.73, 2-3 = 36.68 mm; before 1-3 = 37.19, 1-4 = 37.22 mm),
   which hurts its tracking; marker 4 is being moved outward.
 
 ## Setup
@@ -308,11 +309,11 @@ marker per frame (marker 1..N in Motive's order, visible 0/1, position, residual
 Motive > Streaming > **Labeled Markers**. Then
 
 ```
-python marker_check.py logs\mocap_<time>.csv --id 23
+python marker_check.py logs\mocap_<time>.csv            # glasses; --id N for another body
 ```
 
 flags frames with orientation jumps > 5 deg, marker error > 1 mm, or ~180 deg flips, and
-compares which markers were hidden in bad vs good frames. For the glasses (body 23),
+compares which markers were hidden in bad vs good frames. For the glasses as defined before 2026-12-07 (then body 23),
 marker 2 hidden lets Motive fit markers 1, 3, 4 with 3 and 4 swapped (a 180 deg flip with
 ~0 error), because 1-3 and 1-4 are both ~37.2 mm.
 

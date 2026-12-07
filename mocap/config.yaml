@@ -9,9 +9,9 @@ natnet:
 # Motive rigid body Streaming IDs (Motive > Properties of the rigid body > Streaming ID).
 # null = not set yet; the tools stop and ask you to set it (or pass --id).
 rigid_bodies:
-  glasses: 23      # safety glasses (head)
+  glasses: 30      # safety glasses (head), Motive 'SafetyGlasses' (was 23 before 2026-12-07)
   flowbee: 24      # Flowbee marker tree
-  stick: null      # calibration stick (not built yet): its Streaming ID once it exists in Motive
+  stick: 23        # calibration stick, Motive 'CalibrationStick'
   pointer: flowbee # body used to touch landmarks: an entry above (flowbee, later stick) or a Streaming ID
 
 # Pointer tools: the probe (tip ball) radius and tip of each body that can be the pointer.
@@ -24,10 +24,11 @@ pointer_tools:
     tip_file: calib/pointer_tip.json   # marker 3 = body origin (pivot moved onto the tip ball)
     tip_at_origin: true
   stick:
-    motive_name: null          # the stick's rigid body name in Motive (checked when collect starts)
+    motive_name: CalibrationStick
     probe_radius_mm: 4.65      # tip marker, 9.3 mm diameter
     tip_file: calib/stick_tip.json
-    tip_at_origin: true        # Motive's pivot set on the tip marker, so the tip = body origin
+    tip_at_origin: false       # Motive's pivot is not on the tip yet: tip = marker 5 (pivot_calibrate
+                               # --from-motive). If the pivot is moved onto the tip: true, then re-run it.
 
 paths:
   calib_dir: calib            # pivot results (<name>_tip.json) and T_mesh_glasses.json

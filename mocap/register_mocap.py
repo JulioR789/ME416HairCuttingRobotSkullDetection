@@ -105,9 +105,10 @@ def default_tip_file(cfg):
     return t or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
 
 
-def check_pointer_body(live, pid, tool):
-    """Warn if Motive's body pid doesn't look like the configured pointer tool: wrong name, or
-    (for a tool whose tip is the body origin) no marker at the origin."""
+def check_pointer_body(live, pid, tool, tip_info=None):
+    """Check Motive's body pid against the configured pointer tool. Warns on a wrong name, or (for a
+    tool whose tip is the body origin) no marker at the origin. Stops if the tip file was made from a
+    different marker layout (body re-created or pivot moved since), because the tip would be wrong."""
     from natnet_live import request_rigid_body_descriptions
     try:
         bodies = request_rigid_body_descriptions(live)
@@ -122,8 +123,17 @@ def check_pointer_body(live, pid, tool):
     if want and b["name"] != want:
         print(f"WARNING: Streaming ID {pid} is '{b['name']}' in Motive, but config.yaml expects "
               f"'{want}' for the {tool.get('name', 'pointer')}.")
+    now = np.array(b["markers_m"]) * 1000.0
+    saved = (tip_info or {}).get("markers_body_mm")
+    if saved is not None:
+        saved = np.asarray(saved, float)
+        if saved.shape != now.shape or np.abs(saved - now).max() > 1.0:
+            nm = tool.get("name", "pointer")
+            raise SystemExit(f"'{b['name']}' in Motive no longer matches the marker layout its tip file was "
+                             f"made from (body re-created, or its pivot moved). Re-run: "
+                             f"python pivot_calibrate.py --name {nm} --from-motive")
     if tool.get("tip_at_origin"):
-        d = np.linalg.norm(np.array(b["markers_m"]) * 1000.0, axis=1)
+        d = np.linalg.norm(now, axis=1)
         if d.size and d.min() > 1.0:
             print(f"WARNING: no marker of '{b['name']}' is at its origin (nearest {d.min():.1f} mm). The "
                   "tip is taken as the origin: set the pivot on the tip marker in Motive.")
@@ -430,7 +440,7 @@ def collect(cfg, args):
         nm = tool.get("name", "pointer")
         raise SystemExit(f"No tip calibration at {tip_file}. Run: python pivot_calibrate.py --name {nm} "
                          f"--from-motive  (tip = a marker / the body origin) or --live 20 (pivoting)")
-    tip, _ = load_tip(tip_file)
+    tip, tip_info = load_tip(tip_file)
     r = cfg["registration"].get("probe_radius")
     r = float(r) if r is not None else float(tool.get("probe_radius_mm") or 0.0)
     print(f"Pointer: {tool.get('name', 'pointer')} (Streaming ID {pid}), tip {np.round(tip, 2)} mm in its "
@@ -449,7 +459,7 @@ def collect(cfg, args):
         missing = live.wait_for_bodies([gid, pid])
         if missing:
             raise SystemExit(f"Rigid body ID(s) {missing} not tracked. Check Motive and config.yaml.")
-        check_pointer_body(live, pid, tool)
+        check_pointer_body(live, pid, tool, tip_info)
         print(f"Tracking glasses {gid} and pointer {pid}. Session folder: {session_dir}")
         print(SIDE_NOTE)
         touched = {}
