@@ -10,18 +10,21 @@ except ImportError:
     sys.exit(1)
 
 BAUD_RATE = 115200
-MAX_TRAVEL_TIME_MS = 3200
-MAX_TRAVEL_DISTANCE_MM = 60.0
-DEADBAND_MM = 5.0
 
-# Preset zone lengths in inches -> converted to mm for quick testing
+# Synced with dual-motor ESP32 firmware (M1: GPIO 4/2, M2: GPIO 27/13)
+# Safe mechanical travel cap: 40.0 mm (2133 ms @ 18.75 mm/s)
+MAX_TRAVEL_TIME_MS = 2133
+MAX_TRAVEL_DISTANCE_MM = 40.0
+DEADBAND_MM = 1.5
+
+# Preset zone lengths in inches -> converted to mm (capped at 40.0 mm max safe travel)
 ZONE_PRESETS_INCHES = {
     "top": 1.25,    # 31.75 mm -> goto 32
     "left": 0.40,   # 10.16 mm -> goto 10
     "right": 0.40,  # 10.16 mm -> goto 10
     "back": 0.40,   # 10.16 mm -> goto 10
     "nape": 0.25,   #  6.35 mm -> goto 6
-    "nocut": 2.36,  # 60.00 mm -> goto 60 (full standoff)
+    "nocut": 1.57,  # 40.00 mm -> goto 40 (safe mechanical standoff cap)
 }
 
 
@@ -35,7 +38,6 @@ def find_esp32_port():
     for i, p in enumerate(ports):
         print(f"  [{i}] {p.device} — {p.description}")
 
-    # Prefer common ESP32 USB-to-UART chip descriptions (CP210x, CH340, FTDI, USB Serial)
     esp_keywords = ("cp210", "ch340", "ch910", "ftdi", "usb serial", "uart", "esp32")
     for p in ports:
         desc = f"{p.description} {p.manufacturer or ''}".lower()
@@ -61,7 +63,7 @@ class ESP32ActuatorTester:
         self.expected_duration_ms = 0
 
     def connect(self):
-        print(f"\nConnecting to {self.port} at {BAUD_RATE} baud...")
+        print(f"\nConnecting to {self.port} at {BAUD_RATE} baud (Dual-Motor Sync: M1[4,2] & M2[27,13])...")
         self.ser = serial.Serial(self.port, baudrate=BAUD_RATE, timeout=0.05)
         self.running = True
         threading.Thread(target=self._reader_loop, daemon=True).start()
@@ -91,7 +93,7 @@ class ESP32ActuatorTester:
                             print(
                                 f"\r[VERIFY] Actual elapsed: {elapsed_ms:.0f} ms "
                                 f"(Expected ~{self.expected_duration_ms} ms) | "
-                                f"ESP32 pos: {self.esp32_reported_mm:.0f} mm | "
+                                f"Dual ESP32 pos: {self.esp32_reported_mm:.0f} mm | "
                                 f"Host target: {self.host_expected_mm:.0f} mm\n> ",
                                 end="",
                                 flush=True,
@@ -108,10 +110,14 @@ class ESP32ActuatorTester:
             return
         lower = cmd.lower()
 
-        # Track expected travel time & position locally to compare against ESP32 feedback
+        # Clamp goto targets to 40.0 mm safe mechanical cap and track timing locally
         if lower.startswith("goto "):
             try:
-                target = max(0.0, min(MAX_TRAVEL_DISTANCE_MM, float(lower.split()[1])))
+                raw_val = float(lower.split()[1])
+                target = max(0.0, min(MAX_TRAVEL_DISTANCE_MM, raw_val))
+                if raw_val > MAX_TRAVEL_DISTANCE_MM:
+                    print(f"[CLAMP] {raw_val:.0f} mm exceeds {MAX_TRAVEL_DISTANCE_MM:.0f} mm safe max -> 'goto {int(round(target))}'")
+                cmd = f"goto {int(round(target))}"
                 diff = abs(target - self.host_expected_mm)
                 if diff >= DEADBAND_MM:
                     self.expected_duration_ms = int((diff / MAX_TRAVEL_DISTANCE_MM) * MAX_TRAVEL_TIME_MS)
@@ -151,16 +157,31 @@ class ESP32ActuatorTester:
 
         self.ser.write((cmd + "\n").encode("utf-8"))
 
-    def run_sweep_test(self):
-        """Automated step test across zone positions to verify travel accuracy & deadband."""
-        print("\n=== RUNNING AUTOMATED ACCURACY SWEEP TEST ===")
+    def run_sync_check(self):
+        """Short uncoupled polarity & lockstep check for M1 (4/2) and M2 (27/13)."""
+        print("\n=== RUNNING DUAL-MOTOR POLARITY & SYNC CHECK ===")
+        print("Confirm BOTH actuators retract together on 'home' and extend together on 'goto 20'.")
         steps = [
-            ("home", 3.8),
-            ("goto 32", 2.3),   # TOP (1.25")
-            ("goto 34", 0.6),   # Within 5mm deadband -> should print "Already at target position"
-            ("goto 10", 1.8),   # SIDES / BACK (0.40")
-            ("goto 60", 3.3),   # NO_CUT full standoff
-            ("home", 3.8),      # Return to 0mm
+            ("home", 2.6),
+            ("goto 20", 1.5),
+            ("home", 1.5),
+        ]
+        for cmd, wait_s in steps:
+            print(f"\n[SYNC] Sending: '{cmd}'")
+            self.send(cmd)
+            time.sleep(wait_s)
+        print("\n=== SYNC CHECK COMPLETE ===\n")
+
+    def run_sweep_test(self):
+        """Automated step test across zone positions (capped at 40 mm) to verify travel & deadband."""
+        print("\n=== RUNNING DUAL-ACTUATOR ACCURACY SWEEP TEST (MAX 40 MM) ===")
+        steps = [
+            ("home", 2.6),
+            ("goto 32", 2.1),   # TOP (1.25")
+            ("goto 33", 0.5),   # Within 1.5mm deadband -> should print "[GOTO] Within deadband"
+            ("goto 10", 1.5),   # SIDES / BACK (0.40")
+            ("goto 40", 1.9),   # NO_CUT safe max standoff (40.0 mm)
+            ("home", 2.6),      # Return to 0mm
         ]
         for cmd, wait_s in steps:
             print(f"\n[TEST] Sending: '{cmd}'")
@@ -183,15 +204,16 @@ def main():
     tester = ESP32ActuatorTester(port)
     try:
         tester.connect()
-        print("\nCommands (identical to Arduino Serial Monitor + Python test shortcuts):")
-        print("  goto <0-60>        - Move to exact mm (e.g., 'goto 30', 'goto 60')")
-        print("  home               - Return to 0 mm (fully retracted)")
-        print("  extend <ms>        - Extend for milliseconds (e.g., 'extend 1600')")
-        print("  retract <ms>       - Retract for milliseconds (e.g., 'retract 1600')")
-        print("  stop               - Stop immediately")
-        print("  info               - Query ESP32 status")
+        print("\nDual-Motor Commands (M1: GPIO 4/2 + M2: GPIO 27/13 synced):")
+        print("  sync               - Quick polarity & lockstep check (run uncoupled first!)")
+        print("  goto <0-40>        - Move both motors to exact mm (clamped at 40 mm safe max)")
+        print("  home               - Retract both motors to 0 mm zero reference")
+        print("  extend <ms>        - Extend both motors for milliseconds")
+        print("  retract <ms>       - Retract both motors for milliseconds")
+        print("  stop               - Stop both motors immediately")
+        print("  info               - Query dual-actuator ESP32 status")
         print("  zone <name>        - Send zone preset (top, left, right, back, nape, nocut)")
-        print("  sweep              - Run automated multi-position & deadband accuracy test")
+        print("  sweep              - Run automated 0-40 mm multi-position & deadband test")
         print("  quit               - Exit\n")
 
         while True:
@@ -201,12 +223,14 @@ def main():
             low = user_in.lower()
             if low in ("quit", "exit"):
                 break
+            elif low == "sync":
+                tester.run_sync_check()
             elif low == "sweep":
                 tester.run_sweep_test()
             elif low.startswith("zone "):
                 z_name = low.split(maxsplit=1)[1]
                 if z_name in ZONE_PRESETS_INCHES:
-                    mm = round(ZONE_PRESETS_INCHES[z_name] * 25.4)
+                    mm = min(int(MAX_TRAVEL_DISTANCE_MM), round(ZONE_PRESETS_INCHES[z_name] * 25.4))
                     print(f"[ZONE] {z_name.upper()} ({ZONE_PRESETS_INCHES[z_name]:.2f}\") -> sending 'goto {mm}'")
                     tester.send(f"goto {mm}")
                 else:
