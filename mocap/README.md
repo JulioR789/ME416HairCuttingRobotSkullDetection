@@ -6,15 +6,20 @@ and stream the Flowbee's cutting point into the simulator (`../simulate_haircut.
 
 ## Status (read first)
 
-* **No pointer stick yet.** The Flowbee marker tree (rigid body 24) is the pointer
-  (`rigid_bodies: pointer: flowbee`), tip on marker 3, 15.6 mm ball (radius 7.8). The calibration
-  stick (9.3 mm tip marker, radius 4.65, Motive pivot on the tip marker) is set up in
-  `pointer_tools: stick`. When its rigid body exists: set `rigid_bodies: stick:` to its Streaming
-  ID, `pointer_tools: stick: motive_name:` to its Motive name, and `pointer: stick`. The probe
-  radius follows the pointer automatically and is stored in each session.
+* **The calibration stick is the pointer.** Motive body 23 'CalibrationStick'
+  (`rigid_bodies: pointer: stick`): 5 markers, Motive's pivot on the tip marker (marker 5), so the
+  tip is the body origin (`calib/stick_tip.json`, from `pivot_calibrate.py --name stick --from-motive`).
+  9.3 mm tip marker, probe radius 4.65 mm. The Flowbee marker tree (body 24, tip on marker 3,
+  15.6 mm ball, radius 7.8) is still set up in `pointer_tools: flowbee`; set `pointer: flowbee`
+  to use it instead. The probe radius follows the pointer automatically and is stored in each session.
+* **Head mesh: Bennet1.** `meshes/bennet1/` is fit_skull.py's output for Bennet1's photos
+  (2026-12-07: `safe_skull_boundary.stl`, +3 mm scalp offset, with its clicks and SDF metadata);
+  `calib/bennet1/` holds the landmarks and un-offset skin mesh `landmarks.py` made from it.
+  `config.yaml` points at these. For another person, fit their photos with `../fit_skull.py`, point
+  `paths.boundary_stl` at the new STL (and `paths.landmarks` / `paths.skin_mesh` at new files), and re-run `landmarks.py`.
 * **Registration is provisional.** With the Flowbee as the pointer its markers sit next to the
   glasses' markers and Motive confused them; the last registration failed its quality checks.
-  Treat any skull <-> glasses alignment made with the Flowbee as approximate.
+  Treat any skull <-> glasses alignment made with the Flowbee as approximate, and redo it with the stick.
 * The glasses body (SafetyGlasses, Streaming ID 30; 23 before 2026-12-07) still has two nearly equal
   marker distances (now 1-2 = 36.73, 2-3 = 36.68 mm; before 1-3 = 37.19, 1-4 = 37.22 mm),
   which hurts its tracking; marker 4 is being moved outward.
@@ -77,8 +82,8 @@ that was hidden, then called `sys.exit(1)`, so the tools exited silently with co
 ## 0. Set the rigid body IDs
 
 In Motive, select each rigid body and copy its **Streaming ID** into `config.yaml` →
-`rigid_bodies` (`glasses`, `flowbee`, `pointer`). They are set for the current lab setup
-(glasses 23, Flowbee 24, pointer 24 = the Flowbee); re-check them whenever a body is re-created.
+`rigid_bodies` (`glasses`, `flowbee`, `stick`, `pointer`). They are set for the current lab setup
+(glasses 30, Flowbee 24, stick 23, pointer = the stick); re-check them whenever a body is re-created.
 An ID set to `null` makes a tool stop and ask rather than guess. ID 22 was only the test body, so don't copy it in for
 the glasses. Every command also accepts `--id`.
 

@@ -1,0 +1,16 @@
+{
+  "grid_size": 64,
+  "domain_mm": 300.0,
+  "voxel_step_mm": 4.7619,
+  "origin_min_mm": [
+    -149.984,
+    -154.216,
+    -210.27
+  ],
+  "centroid_mm": [
+    0.016,
+    -4.216,
+    -60.27
+  ],
+  "unit_scale_mm": 0.1
+}

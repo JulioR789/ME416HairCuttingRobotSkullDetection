@@ -12,35 +12,35 @@ rigid_bodies:
   glasses: 30      # safety glasses (head), Motive 'SafetyGlasses' (was 23 before 2026-12-07)
   flowbee: 24      # Flowbee marker tree
   stick: 23        # calibration stick, Motive 'CalibrationStick'
-  pointer: flowbee # body used to touch landmarks: an entry above (flowbee, later stick) or a Streaming ID
+  pointer: stick   # body used to touch landmarks: an entry above (stick or flowbee) or a Streaming ID
 
 # Pointer tools: the probe (tip ball) radius and tip of each body that can be the pointer.
 # The pointer's entry is used by register_mocap.py collect/verify, and every new session stores
 # the radius it was recorded with; old sessions are matched to a tool by their pointer's ID.
 pointer_tools:
-  flowbee:
-    motive_name: FlowbeeBody
-    probe_radius_mm: 7.8       # 15.6 mm tip ball
-    tip_file: calib/pointer_tip.json   # marker 3 = body origin (pivot moved onto the tip ball)
-    tip_at_origin: true
   stick:
     motive_name: CalibrationStick
     probe_radius_mm: 4.65      # tip marker, 9.3 mm diameter
     tip_file: calib/stick_tip.json
-    tip_at_origin: false       # Motive's pivot is not on the tip yet: tip = marker 5 (pivot_calibrate
-                               # --from-motive). If the pivot is moved onto the tip: true, then re-run it.
+    tip_at_origin: true        # Motive's pivot is on the tip marker (5), so the tip = body origin
+  flowbee:
+    motive_name: FlowbeeBody
+    probe_radius_mm: 7.8       # 15.6 mm tip ball
+    tip_file: calib/pointer_tip.json   # marker 3 = body origin (pivot on the tip ball)
+    tip_at_origin: true
 
 paths:
   calib_dir: calib            # pivot results (<name>_tip.json) and T_mesh_glasses.json
   sessions_dir: sessions      # raw CSVs recorded by register_mocap.py collect
   logs_dir: logs              # raw CSVs recorded by pivot_calibrate.py --live
   skull_repo: ..                # this repo's root (mocap/ lives inside it)
-  boundary_stl: ../output/safe_skull_boundary.stl   # +3 mm scalp offset (cutting boundary)
+  boundary_stl: meshes/bennet1/safe_skull_boundary.stl   # Bennet1 photos, fitted 2026-12-07 (+3 mm scalp offset)
+  # (before: ../output/safe_skull_boundary.stl, the repo's default photos)
   # Landmarks + skin (un-offset) mesh used for registration. `python landmarks.py` writes
   # these two from the STL (chin landmark approximate). When Julio exports the official
   # files, point these at registration_landmarks.json and his un-offset skin mesh instead.
-  landmarks: calib/mesh_landmarks.json
-  skin_mesh: calib/skin_mesh_from_stl.stl
+  landmarks: calib/bennet1/mesh_landmarks.json
+  skin_mesh: calib/bennet1/skin_mesh_from_stl.stl
 
 pivot:
   min_spread_deg: 30        # warn if the largest rotation between any two frames is smaller
@@ -52,7 +52,7 @@ registration:
   # Pointer tip shape. The calibrated "tip" is the CENTER of the pointer's tip marker ball, so the
   # recorded points sit one radius off the skin; registration and verify fit them to the
   # skin offset outward by this radius. 0 = sharp tip.
-  probe_radius: null        # mm. null = from pointer_tools (Flowbee 7.8, stick 4.65); a number overrides it
+  probe_radius: null        # mm. null = from pointer_tools (stick 4.65, Flowbee 7.8); a number overrides it
   capture_seconds: 0.5      # averaging window for one landmark touch
   max_capture_motion_mm: 1.0  # reject a touch if the tip (in the glasses frame) moves more than this
   landmark_flag_mm: 10.0    # flag a landmark whose residual after the landmark fit is larger
