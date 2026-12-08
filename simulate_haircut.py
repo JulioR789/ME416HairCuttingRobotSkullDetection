@@ -53,12 +53,13 @@ PORT = 8050
 ESP32_MAX_TRAVEL_MM = 40.0
 ESP32_SPEED_MM_PER_SEC = 60.0 / 3.2  # 18.75 mm/s
 ESP32_MAX_TRAVEL_MS = (ESP32_MAX_TRAVEL_MM / ESP32_SPEED_MM_PER_SEC) * 1000.0  # 2133.3 ms
-ESP32_DEADBAND_MM = 1.5
+ESP32_DEADBAND_MM = 5.0
 
 
 class HardwareBridge:
     """
-    Non-blocking, preemptive hardware bridge for the ESP32 linear actuator.
+    Non-blocking, preemptive hardware bridge for the dual-actuator ESP32 controller
+    (M1: GPIO 4/2 + M2: GPIO 27/13 driven simultaneously).
     Caps max extension at 40.0 mm and overwrites pending/in-flight commands
     immediately when a newer zone or home command arrives.
     """
@@ -68,7 +69,7 @@ class HardwareBridge:
         self.port_name = None
         self.connected = False
         self.last_tx_cmd = "home"
-        self.last_rx_line = "[INIT] Waiting for ESP32 serial..."
+        self.last_rx_line = "[INIT] Waiting for Dual-Actuator ESP32 serial..."
         self.esp32_reported_pos_mm = 0.0
         self.esp32_target_pos_mm = 0.0
         self.esp32_is_moving = False
@@ -80,12 +81,14 @@ class HardwareBridge:
         self._cmd_event = threading.Event()
         self._worker_started = False
 
-        # WIP Clipper Mocap Pose State (6-DOF: x, y, z in mm + nx, ny, nz surface normal)
+        # Clipper Mocap Pose State (6-DOF: x, y, z in mm + nx, ny, nz shroud axis + tx, ty, tz roll tangent)
         self.mocap_connected = False
-        self.mocap_source = "WIP Stub (Awaiting Tracking Stream)"
+        self.mocap_source = "OptiTrack NatNet Stream"
         self.mocap_pose = {
             "x": 0.0, "y": 95.0, "z": 20.0,
             "nx": 0.0, "ny": 1.0, "nz": 0.2,
+            "tx": 1.0, "ty": 0.0, "tz": 0.0,
+            "has_tangent": False,
             "timestamp": 0.0,
             "valid": False,
         }
@@ -136,7 +139,7 @@ class HardwareBridge:
                 self.esp32_target_pos_mm = 0.0
                 self.esp32_is_moving = False
                 self.last_motion_update_t = time.time()
-            self.log_line(f"[HOST] Connected to {port_name} @ {baud} (Max Stroke: {ESP32_MAX_TRAVEL_MM:.0f}mm)")
+            self.log_line(f"[HOST] Connected to {port_name} @ {baud} (Dual Sync M1[4,2]+M2[27,13] | Max {ESP32_MAX_TRAVEL_MM:.0f}mm)")
             threading.Thread(target=self._read_loop, daemon=True).start()
             return True, f"Connected to {port_name}"
         except Exception as exc:
@@ -181,7 +184,7 @@ class HardwareBridge:
                     pass
             elif lower == "home":
                 self.esp32_target_pos_mm = 0.0
-                self.esp32_is_moving = True  # Always allow full homing sweep to 0mm
+                self.esp32_is_moving = True
             elif lower == "stop":
                 self.esp32_target_pos_mm = self.esp32_reported_pos_mm
                 self.esp32_is_moving = False
@@ -247,7 +250,7 @@ class HardwareBridge:
                                     self.esp32_is_moving = False
                             except ValueError:
                                 pass
-                    elif line.startswith("[GOTO] Target:"):
+                    elif "Target:" in line:
                         try:
                             t_str = line.split("Target:")[1].split("mm")[0].strip()
                             self.esp32_target_pos_mm = float(t_str)
@@ -259,6 +262,7 @@ class HardwareBridge:
 
     def update_mocap_pose(self, pose_dict):
         with self.lock:
+            has_tang = all(k in pose_dict for k in ("tx", "ty", "tz"))
             self.mocap_pose.update({
                 "x": float(pose_dict.get("x", self.mocap_pose["x"])),
                 "y": float(pose_dict.get("y", self.mocap_pose["y"])),
@@ -266,6 +270,10 @@ class HardwareBridge:
                 "nx": float(pose_dict.get("nx", self.mocap_pose["nx"])),
                 "ny": float(pose_dict.get("ny", self.mocap_pose["ny"])),
                 "nz": float(pose_dict.get("nz", self.mocap_pose["nz"])),
+                "tx": float(pose_dict.get("tx", self.mocap_pose["tx"])),
+                "ty": float(pose_dict.get("ty", self.mocap_pose["ty"])),
+                "tz": float(pose_dict.get("tz", self.mocap_pose["tz"])),
+                "has_tangent": has_tang,
                 "timestamp": time.time(),
                 "valid": True,
             })
@@ -398,7 +406,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .switch-info { display: flex; flex-direction: column; }
     .switch-name { font-size: 12px; font-weight: 700; color: #f8fafc; }
     .switch-sub { font-size: 10.5px; color: #94a3b8; }
-    .wip-tag {
+    .live-tag {
       font-size: 9.5px; font-weight: 800; background: rgba(192, 132, 252, 0.15);
       color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); border-radius: 4px;
       padding: 1px 5px; margin-left: 5px;
@@ -497,8 +505,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     .zone-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; }
     .zone-label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
     .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
-    input[type="range"] { width: 115px; accent-color: #38bdf8; }
-    .val-tag { width: 50px; text-align: right; font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 600; }
+    input[type="range"] { width: 105px; accent-color: #38bdf8; }
+    .val-tag { width: 72px; text-align: right; font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 600; font-size: 11px; }
 
     .btn-row { display: flex; gap: 7px; flex-wrap: wrap; }
     button.action-btn {
@@ -584,8 +592,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       <div class="switch-row">
         <div class="switch-info">
-          <span class="switch-name">Mirror ESP32 Linear Actuator <span class="preempt-tag">MAX 40MM</span></span>
-          <span class="switch-sub">Preemptive sync capped at 40 mm to prevent flexing</span>
+          <span class="switch-name">Mirror Dual ESP32 Actuators <span class="preempt-tag">MAX 40MM</span></span>
+          <span class="switch-sub">Synced M1(4/2)+M2(27/13) with >=5mm zone separation</span>
         </div>
         <label class="toggle-switch">
           <input type="checkbox" id="chk-mirror-actuator">
@@ -595,8 +603,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       <div class="switch-row">
         <div class="switch-info">
-          <span class="switch-name">Mirror Clipper Mocap <span class="wip-tag">WIP</span></span>
-          <span class="switch-sub" id="mocap-sub-label">Drive clipper pose from tracking stream (stub)</span>
+          <span class="switch-name">Mirror Clipper Mocap <span class="live-tag">6-DOF</span></span>
+          <span class="switch-sub" id="mocap-sub-label">Drive clipper position, tilt &amp; twist from Motive</span>
         </div>
         <label class="toggle-switch">
           <input type="checkbox" id="chk-mirror-mocap">
@@ -619,7 +627,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div id="consumer-panel" style="display:flex; flex-direction:column; gap:11px;">
       <div class="brand-header">
         <h1>Choose Your Haircut</h1>
-        <p>Home the guard before starting, then select a style preset below (capped at 1.55" / 40 mm safe mechanical travel).</p>
+        <p>Home the guard before starting, then select a style preset below (zones maintain &ge;5 mm goto spacing up to 40 mm).</p>
       </div>
 
       <div>
@@ -630,7 +638,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-name">Classic Crew</span>
               <span class="preset-badge">Popular</span>
             </div>
-            <div class="preset-desc">Neat, textured top with tapered sides &amp; clean nape.</div>
+            <div class="preset-desc">Neat, textured top with stepped sides &amp; clean nape.</div>
             <div class="preset-specs">Top 1.25" · Sides 0.40"</div>
           </div>
 
@@ -640,7 +648,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Medium</span>
             </div>
             <div class="preset-desc">Fuller crown length with natural medium sides.</div>
-            <div class="preset-specs">Top 1.50" · Sides 0.75"</div>
+            <div class="preset-specs">Top 1.50" · Sides 0.80"</div>
           </div>
 
           <div class="preset-card" data-preset="hightight">
@@ -649,7 +657,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Short</span>
             </div>
             <div class="preset-desc">Crisp military-inspired crop with ultra-close fade.</div>
-            <div class="preset-specs">Top 0.75" · Sides 0.20"</div>
+            <div class="preset-specs">Top 0.80" · Sides 0.40"</div>
           </div>
 
           <div class="preset-card" data-preset="buzz">
@@ -657,8 +665,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-name">Uniform Buzz</span>
               <span class="preset-badge">#3 Guard</span>
             </div>
-            <div class="preset-desc">Clean, even single-length cut all around the head.</div>
-            <div class="preset-specs">All Zones 0.35"</div>
+            <div class="preset-desc">Clean, uniform single-length cut across all zones.</div>
+            <div class="preset-specs">All Zones 0.40" (goto 10)</div>
           </div>
 
           <div class="preset-card" data-preset="crop">
@@ -667,7 +675,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
               <span class="preset-badge">Modern</span>
             </div>
             <div class="preset-desc">Longer crown volume paired with tight back &amp; sides.</div>
-            <div class="preset-specs">Top 1.40" · Sides 0.30"</div>
+            <div class="preset-specs">Top 1.40" · Sides 0.40"</div>
           </div>
 
           <div class="preset-card" data-preset="trim">
@@ -687,44 +695,47 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="recipe-pills">
             <div class="pill"><span>Top</span><strong id="pill-top">1.25"</strong></div>
             <div class="pill"><span>Sides</span><strong id="pill-sides">0.40"</strong></div>
-            <div class="pill"><span>Back</span><strong id="pill-back">0.40"</strong></div>
-            <div class="pill"><span>Nape</span><strong id="pill-nape">0.25"</strong></div>
+            <div class="pill"><span>Back</span><strong id="pill-back">0.80"</strong></div>
+            <div class="pill"><span>Nape</span><strong id="pill-nape">0.20"</strong></div>
           </div>
           <div style="font-size:10.5px; color:#94a3b8; display:flex; justify-content:space-between;">
-            <span>Ear &amp; Face Guard: <b style="color:#34d399;">Auto-Locked (40 mm)</b></span>
+            <span>Zone Spacing: <b style="color:#34d399;">&ge;5 mm Goto Lock</b></span>
             <span id="active-preset-tag" style="color:#38bdf8; font-weight:600;">Preset: Classic Crew</span>
           </div>
         </div>
 
         <button class="drawer-toggle" id="btn-drawer" style="margin-top:7px;">
-          <span>Customize Individual Zone Lengths (Max 1.55")</span>
+          <span>Customize Zone Lengths (&ge;5 mm Goto Diff)</span>
           <span id="drawer-arrow">▼</span>
         </button>
         <div class="drawer-content" id="drawer-content">
+          <div style="font-size:10px; color:#94a3b8; margin-bottom:7px;">
+            Distinct zone commands must differ by at least <b>5 mm</b> (e.g. <code>goto 12</code> blocks <code>7–17 mm</code>) so the actuator registers separate stops.
+          </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#eab308"></span>Top Length</span>
-            <input type="range" id="len-1" min="0.20" max="1.55" step="0.05" value="1.25">
-            <span class="val-tag" id="val-1">1.25"</span>
+            <input type="range" id="len-1" min="0.20" max="1.55" step="0.01" value="1.26">
+            <span class="val-tag" id="val-1">1.26" (32)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#22c55e"></span>Left Side</span>
-            <input type="range" id="len-2" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-2">0.40"</span>
+            <input type="range" id="len-2" min="0.15" max="1.55" step="0.01" value="0.39">
+            <span class="val-tag" id="val-2">0.39" (10)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#3b82f6"></span>Right Side</span>
-            <input type="range" id="len-3" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-3">0.40"</span>
+            <input type="range" id="len-3" min="0.15" max="1.55" step="0.01" value="0.39">
+            <span class="val-tag" id="val-3">0.39" (10)</span>
           </div>
           <div class="zone-row">
             <span class="zone-label"><span class="swatch" style="background:#a855f7"></span>Back</span>
-            <input type="range" id="len-4" min="0.15" max="1.55" step="0.05" value="0.40">
-            <span class="val-tag" id="val-4">0.40"</span>
+            <input type="range" id="len-4" min="0.15" max="1.55" step="0.01" value="0.79">
+            <span class="val-tag" id="val-4">0.79" (20)</span>
           </div>
           <div class="zone-row" style="margin-bottom:0;">
             <span class="zone-label"><span class="swatch" style="background:#ef4444"></span>Neckline Taper</span>
-            <input type="range" id="len-5" min="0.10" max="1.25" step="0.05" value="0.25">
-            <span class="val-tag" id="val-5">0.25"</span>
+            <input type="range" id="len-5" min="0.10" max="1.35" step="0.01" value="0.20">
+            <span class="val-tag" id="val-5">0.20" (5)</span>
           </div>
         </div>
       </div>
@@ -740,7 +751,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
 
       <div class="btn-row">
-        <button class="action-btn btn-home" id="btn-home-consumer" style="flex:0.55;" title="Retract actuator to 0 mm zero reference before starting">⌂ Home (0 mm)</button>
+        <button class="action-btn btn-home" id="btn-home-consumer" style="flex:0.55;" title="Retract both actuators to 0 mm zero reference before starting">⌂ Home (0 mm)</button>
         <button class="action-btn btn-start" id="btn-auto-consumer">▶ Start Guided Cut</button>
         <button class="action-btn btn-reset" id="btn-reset-consumer" style="flex:0.42;">Reset</button>
       </div>
@@ -749,19 +760,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <!-- 2. ENGINEERING / HARDWARE & MOCAP INTERFACE -->
     <div id="engineer-panel" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
       <div class="card">
-        <h2>Actuator &amp; Shroud Telemetry (Safe Cap: 40 mm / 2133 ms)</h2>
+        <h2>Dual-Actuator &amp; Shroud Telemetry (Safe Cap: 40 mm / 2133 ms)</h2>
         <div class="telemetry-grid">
           <div class="tele-box">
             <div class="tele-title">DETECTED ZONE</div>
             <div class="tele-val" id="tele-zone">TOP</div>
           </div>
           <div class="tele-box">
-            <div class="tele-title">ACTUATOR STATE</div>
+            <div class="tele-title">DUAL ACTUATOR STATE</div>
             <div class="tele-val badge-safe" id="tele-state">BLADE ACTIVE</div>
           </div>
           <div class="tele-box">
             <div class="tele-title">SHROUD STROKE</div>
-            <div class="tele-val" id="tele-ext">31.8 mm (1.25")</div>
+            <div class="tele-val" id="tele-ext">32.0 mm (1.26")</div>
           </div>
           <div class="tele-box">
             <div class="tele-title">ACTIVE ESP32 CMD</div>
@@ -771,7 +782,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h2>ESP32 Linear Actuator Link (115200 Baud)</h2>
+        <h2>Dual ESP32 Linear Actuator Link (M1: 4/2 + M2: 27/13)</h2>
         <div class="serial-controls">
           <select id="serial-port-select">
             <option value="">No COM port (Virtual Firmware Mode)</option>
@@ -780,25 +791,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <button class="btn-mini" id="btn-connect-serial">Connect</button>
         </div>
         <div class="serial-controls">
-          <input type="text" id="manual-cmd-input" placeholder="Send cmd: goto 30, goto 40, home, stop, info..." />
+          <input type="text" id="manual-cmd-input" placeholder="Send dual cmd: goto 30, goto 40, home, stop, info..." />
           <button class="btn-mini" id="btn-send-cmd">Send</button>
         </div>
         <div class="serial-controls" style="margin-bottom:6px;">
-          <button class="action-btn btn-home" id="btn-home-eng" style="padding:7px; font-size:11.5px;">⌂ Home Actuator (0 mm Zero)</button>
+          <button class="action-btn btn-home" id="btn-home-eng" style="padding:7px; font-size:11.5px;">⌂ Home Dual Actuators (0 mm)</button>
           <button class="btn-mini" id="btn-stop-eng" style="background:#7f1d1d; border-color:#ef4444;">STOP</button>
         </div>
-        <div class="serial-box" id="serial-log-box">[INIT] Preemptive ESP32 bridge ready (40mm max / 2133ms)...</div>
+        <div class="serial-box" id="serial-log-box">[INIT] Dual-actuator ESP32 bridge ready (M1[4,2] + M2[27,13] | >=5mm zone diff)...</div>
       </div>
 
       <div class="card" style="border-color:#581c87;">
-        <h2 style="color:#c084fc;">Clipper Motion Capture Hook (WIP Placeholder)</h2>
+        <h2 style="color:#c084fc;">Clipper Motion Capture Stream (6-DOF Pose)</h2>
         <div style="font-size:11px; color:#cbd5e1; line-height:1.4; margin-bottom:6px;">
-          Ready for <code>POST /api/mocap</code> JSON pose stream (<code>{x, y, z, nx, ny, nz}</code>). Subject head-movement compensation is deferred to a future revision.
+          Receiving <code>POST /api/mocap</code> JSON pose stream (<code>{x, y, z, nx, ny, nz, tx, ty, tz}</code>) from <code>mocap_to_sim.py</code>.
         </div>
         <div class="telemetry-grid">
           <div class="tele-box">
             <div class="tele-title">MOCAP STREAM</div>
-            <div class="tele-val" id="tele-mocap-status" style="color:#c084fc;">WIP STANDBY</div>
+            <div class="tele-val" id="tele-mocap-status" style="color:#c084fc;">STANDBY</div>
           </div>
           <div class="tele-box">
             <div class="tele-title">CLIPPER XYZ (MM)</div>
@@ -842,7 +853,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div id="viewport">
     <div id="safety-banner">
       <span class="dot-safe" id="safety-dot"></span>
-      <span id="safety-text">Zone: TOP · Guard Set to 1.25"</span>
+      <span id="safety-text">Zone: TOP · Guard Set to 1.26" (goto 32)</span>
     </div>
 
     <div id="floating-bar">
@@ -873,15 +884,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // Safe mechanical extension limit: 40.0 mm (prevents shroud flexing)
     const FW_MAX_TRAVEL_MM = 40.0;
     const FW_SPEED_MM_PER_SEC = 60.0 / 3.2; // 18.75 mm/s
-    const FW_DEADBAND_MM = 1.5;
+    const FW_DEADBAND_MM = 5.0;
 
+    // Minimum required separation between distinct zone goto commands (in mm).
+    // If one zone is at goto 12, no other distinct zone can sit in 8..16 (must be <=7 or >=17).
+    const MIN_ZONE_GOTO_DIFF_MM = 5;
+
+    // Anti-bounce zone hysteresis & dwell filtering
+    const ZONE_HYSTERESIS_MM = 5.0; // New zone must be >= 5 mm closer than current zone
+    const ZONE_DWELL_MS = 160;      // Candidate zone must stay stable for 160 ms before switching
+
+    // All presets use integer goto targets separated by >= 5 mm (or exact equality)
     const HAIRCUT_PRESETS = {
-      crew:      { name: "Classic Crew",      top: 1.25, left: 0.40, right: 0.40, back: 0.40, nape: 0.25 },
-      taper:     { name: "Executive Taper",   top: 1.50, left: 0.75, right: 0.75, back: 0.75, nape: 0.35 },
-      hightight: { name: "High & Tight",      top: 0.75, left: 0.20, right: 0.20, back: 0.20, nape: 0.15 },
-      buzz:      { name: "Uniform Buzz",      top: 0.35, left: 0.35, right: 0.35, back: 0.35, nape: 0.25 },
-      crop:      { name: "Textured Crop",     top: 1.40, left: 0.30, right: 0.30, back: 0.30, nape: 0.20 },
-      trim:      { name: "Max Guard Trim",    top: 1.55, left: 1.00, right: 1.00, back: 1.00, nape: 0.50 },
+      crew:      { name: "Classic Crew",      top: 32 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 20 / 25.4, nape:  5 / 25.4 },
+      taper:     { name: "Executive Taper",   top: 35 / 25.4, left: 20 / 25.4, right: 20 / 25.4, back: 25 / 25.4, nape: 10 / 25.4 },
+      hightight: { name: "High & Tight",      top: 20 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 10 / 25.4, nape:  5 / 25.4 },
+      buzz:      { name: "Uniform Buzz",      top: 10 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 10 / 25.4, nape: 10 / 25.4 },
+      crop:      { name: "Textured Crop",     top: 35 / 25.4, left: 10 / 25.4, right: 10 / 25.4, back: 15 / 25.4, nape:  5 / 25.4 },
+      trim:      { name: "Max Guard Trim",    top: 35 / 25.4, left: 25 / 25.4, right: 25 / 25.4, back: 25 / 25.4, nape: 15 / 25.4 },
     };
 
     const ZONE_NAMES = ["NO_CUT", "TOP", "LEFT", "RIGHT", "BACK", "NAPE", "EAR_GUARD"];
@@ -914,7 +934,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     controls.target.set(0, 0, 0);
 
     // =========================================================================
-    // 4-MODE DIGITAL TWIN STATE (Preemptive Actuator Mirror x Clipper Mocap)
+    // 4-MODE DIGITAL TWIN STATE (Dual Actuator Mirror x 6-DOF Clipper Mocap)
     // =========================================================================
     let mirrorActuator = false;
     let mirrorMocap = false;
@@ -922,6 +942,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     let lastDispatchedZoneId = -1;
     let lastCommandText = "goto 32";
     let pendingFetchController = null;
+
+    // Candidate zone dwell tracker to prevent boundary chatter
+    let pendingZoneCandidate = -1;
+    let pendingZoneSinceMs = 0;
 
     const chkActuator = document.getElementById('chk-mirror-actuator');
     const chkMocap = document.getElementById('chk-mirror-mocap');
@@ -935,20 +959,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         modeBadge.textContent = "1. FULL SIMULATION";
         modeBadge.className = "mode-pill";
       } else if (mirrorActuator && !mirrorMocap) {
-        modeBadge.textContent = "2. ACTUATOR MIRROR";
+        modeBadge.textContent = "2. DUAL ACTUATOR MIRROR";
         modeBadge.className = "mode-pill mirror-act";
       } else if (!mirrorActuator && mirrorMocap) {
-        modeBadge.textContent = "3. MOCAP MIRROR (WIP)";
+        modeBadge.textContent = "3. MOCAP MIRROR (6-DOF)";
         modeBadge.className = "mode-pill mirror-mocap";
       } else {
         modeBadge.textContent = "4. FULL SYSTEM MIRROR";
         modeBadge.className = "mode-pill mirror-full";
       }
 
-      document.getElementById('tele-mocap-status').textContent = mirrorMocap ? "WIP LISTENING" : "WIP STANDBY";
+      document.getElementById('tele-mocap-status').textContent = mirrorMocap ? "6-DOF ACTIVE" : "STANDBY";
       document.getElementById('mocap-sub-label').textContent = mirrorMocap
-        ? "WIP: Awaiting live clipper mocap coordinates..."
-        : "Drive clipper pose from tracking stream (stub)";
+        ? "Live 6-DOF sync: position, tilt & twist active"
+        : "Drive clipper position, tilt & twist from Motive";
     }
 
     chkActuator.addEventListener('change', () => {
@@ -979,11 +1003,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }).catch(() => {});
     }
 
-    // Home Actuator to 0 mm reference before starting a haircut
     function triggerHomeActuator() {
       targetStrokeMm = 0.0;
       activeDispatchedTargetMm = 0.0;
       lastDispatchedZoneId = -1;
+      pendingZoneCandidate = -1;
       sendEsp32Command("home", true);
       if (!document.getElementById('toggle-speed').checked) {
         currentStrokeMm = 0.0;
@@ -1002,9 +1026,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function dispatchActuatorCommandForZone(zoneId, forceSend = false) {
       let desiredMm = 0.0;
       if (zoneId >= 1 && zoneId <= 5) {
-        desiredMm = Math.min(FW_MAX_TRAVEL_MM, getTargetLengthInches(zoneId) * 25.4);
+        desiredMm = Math.min(FW_MAX_TRAVEL_MM, Math.round(getTargetLengthInches(zoneId) * 25.4));
       } else {
-        // In NO_CUT / EAR_GUARD, extend telescoping shroud to safe 40mm max standoff
         desiredMm = FW_MAX_TRAVEL_MM;
       }
 
@@ -1072,7 +1095,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       inp.value = "";
     });
 
-    // Poll backend hardware/mocap state at 10 Hz
+    // Poll backend hardware/mocap state at 20 Hz for responsive 6-DOF tracking
     setInterval(async () => {
       try {
         const res = await fetch('/api/state');
@@ -1100,11 +1123,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           if (mp.valid) {
             const mPos = new THREE.Vector3(mp.x, mp.y, mp.z);
             const mNorm = new THREE.Vector3(mp.nx, mp.ny, mp.nz).normalize();
-            moveClipperToSurface(mPos, mNorm);
+            const mTang = mp.has_tangent
+              ? new THREE.Vector3(mp.tx, mp.ty, mp.tz).normalize()
+              : null;
+            moveClipperToSurface(mPos, mNorm, mTang);
           }
         }
       } catch (e) {}
-    }, 100);
+    }, 50);
 
     refreshSerialPorts();
 
@@ -1390,7 +1416,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       resetAllHair();
       if (guidedCutWaypoints.length > 0) {
         suctionActive = false;
-        moveClipperToSurface(guidedCutWaypoints[0].pos, guidedCutWaypoints[0].norm);
+        moveClipperToSurface(guidedCutWaypoints[0].pos, guidedCutWaypoints[0].norm, null, true);
       }
     }
 
@@ -1430,8 +1456,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // Hair & Clipper State
     let clipperPos = new THREE.Vector3(0, 95, 20);
     let clipperNormal = new THREE.Vector3(0, 1, 0.2).normalize();
-    let currentStrokeMm = 31.75;
-    let targetStrokeMm = 31.75;
+    let currentStrokeMm = 32.0;
+    let targetStrokeMm = 32.0;
     let currentDetectedZone = 1;
 
     function resetAllHair() {
@@ -1538,7 +1564,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       hairGeo.attributes.color.needsUpdate = true;
     }
 
-    // 7-Stage Telescoping Flowbee Shroud + Linear Actuator Assembly
+    // 7-Stage Telescoping Flowbee Shroud + Dual Linear Actuator Assembly
     const endEffector = new THREE.Group();
     const matGreyStage = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.45, metalness: 0.25 });
     const matDarkRim   = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.35 });
@@ -1588,16 +1614,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const flangeLip = createRectangularTube(baseOuterW + 4.0, baseOuterD + 4.0, 2.5, 2.0, matDarkRim);
     endEffector.add(flangeLip);
 
+    // Symmetric clevis mounts on BOTH sides (+Z and -Z) for dual-actuator drive
     const clevisZ = baseOuterD / 2 + 4.5;
     const earGeo = new THREE.BoxGeometry(2.4, 9.0, 7.5);
-    const clevisEarL = new THREE.Mesh(earGeo, matDarkRim);
-    clevisEarL.position.set(-4.2, 4.5, clevisZ);
-    const clevisEarR = new THREE.Mesh(earGeo, matDarkRim);
-    clevisEarR.position.set( 4.2, 4.5, clevisZ);
-    const clevisPin = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.6, 12.5, 14), matChromeRod);
-    clevisPin.rotation.z = Math.PI / 2;
-    clevisPin.position.set(0, 6.2, clevisZ + 1.2);
-    endEffector.add(clevisEarL, clevisEarR, clevisPin);
+    for (const sideSign of [1, -1]) {
+      const zPos = sideSign * clevisZ;
+      const earL = new THREE.Mesh(earGeo, matDarkRim);
+      earL.position.set(-4.2, 4.5, zPos);
+      const earR = new THREE.Mesh(earGeo, matDarkRim);
+      earR.position.set( 4.2, 4.5, zPos);
+      const pin = new THREE.Mesh(new THREE.CylinderGeometry(1.6, 1.6, 12.5, 14), matChromeRod);
+      pin.rotation.z = Math.PI / 2;
+      pin.position.set(0, 6.2, sideSign * (clevisZ + 1.2));
+      endEffector.add(earL, earR, pin);
+    }
 
     const movingFlowbeeGroup = new THREE.Group();
     const redW = baseOuterW - NUM_STAGES * 2.9;
@@ -1615,9 +1645,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     collarClamp.position.set(0, 15.5, 0);
     movingFlowbeeGroup.add(collarClamp);
 
-    const sideArm = new THREE.Mesh(new THREE.BoxGeometry(16.0, 7.0, 15.0), matActuator);
-    sideArm.position.set(0, 15.5, (redD + 5.0) / 2 + 5.5);
-    movingFlowbeeGroup.add(sideArm);
+    // Dual side arms & dual actuator bodies (+Z and -Z)
+    for (const sideSign of [1, -1]) {
+      const sideArm = new THREE.Mesh(new THREE.BoxGeometry(16.0, 7.0, 15.0), matActuator);
+      sideArm.position.set(0, 15.5, sideSign * ((redD + 5.0) / 2 + 5.5));
+      const actuatorBody = new THREE.Mesh(new THREE.BoxGeometry(11.5, 44.0, 11.5), matActuator);
+      actuatorBody.position.set(0, 34.0, sideSign * (clevisZ + 1.2));
+      movingFlowbeeGroup.add(sideArm, actuatorBody);
+    }
 
     const vacuumHose = new THREE.Mesh(
       new THREE.CylinderGeometry(12.5, 13.5, 36.0, 24),
@@ -1626,14 +1661,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     vacuumHose.position.set(0, 36.0, 0);
     movingFlowbeeGroup.add(vacuumHose);
 
-    const actuatorBody = new THREE.Mesh(new THREE.BoxGeometry(11.5, 44.0, 11.5), matActuator);
-    actuatorBody.position.set(0, 34.0, clevisZ + 1.2);
-    movingFlowbeeGroup.add(actuatorBody);
-
     endEffector.add(movingFlowbeeGroup);
 
-    const actuatorRod = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 1.0, 14), matChromeRod);
-    endEffector.add(actuatorRod);
+    const actuatorRod1 = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 1.0, 14), matChromeRod);
+    const actuatorRod2 = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 1.0, 14), matChromeRod);
+    endEffector.add(actuatorRod1, actuatorRod2);
 
     const statusHalo = new THREE.Mesh(
       new THREE.RingGeometry(27.0, 29.0, 32),
@@ -1656,8 +1688,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const rodBottomY = 6.2;
       const rodTopY = clampedStroke + 16.0;
       const rodLen = Math.max(2.0, rodTopY - rodBottomY);
-      actuatorRod.scale.set(1, rodLen, 1);
-      actuatorRod.position.set(0, rodBottomY + rodLen / 2, clevisZ + 1.2);
+      actuatorRod1.scale.set(1, rodLen, 1);
+      actuatorRod1.position.set(0, rodBottomY + rodLen / 2,  (clevisZ + 1.2));
+      actuatorRod2.scale.set(1, rodLen, 1);
+      actuatorRod2.position.set(0, rodBottomY + rodLen / 2, -(clevisZ + 1.2));
     }
 
     function getTargetLengthInches(zoneId) {
@@ -1665,6 +1699,78 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         return parseFloat(document.getElementById(`len-${zoneId}`).value);
       }
       return 0.0;
+    }
+
+    // Enforce that every zone's goto <mm> command differs by at least MIN_ZONE_GOTO_DIFF_MM (5 mm)
+    // from all other zones (unless intentionally identical, i.e. diff === 0).
+    // Note: NO_CUT / EAR_GUARD uses goto 40, so cutting zones are capped at 35 mm (40 - 5 = 35)
+    // to preserve >= 5 mm separation from the 40 mm lockout position as well.
+    function enforceMinimumZoneGotoSeparation(changedZoneId) {
+      const MAX_CUT_GOTO_MM = 35; // 40 mm lockout - 5 mm min diff
+      const MIN_CUT_GOTO_MM = 5;
+
+      const zoneMm = {};
+      for (let z = 1; z <= 5; z++) {
+        const rawMm = Math.round(parseFloat(document.getElementById(`len-${z}`).value) * 25.4);
+        zoneMm[z] = Math.max(MIN_CUT_GOTO_MM, Math.min(MAX_CUT_GOTO_MM, rawMm));
+      }
+
+      const anchorMm = zoneMm[changedZoneId];
+
+      // Adjust any other zone whose goto command falls within 1..4 mm of anchorMm
+      for (let z = 1; z <= 5; z++) {
+        if (z === changedZoneId) continue;
+        const diff = zoneMm[z] - anchorMm;
+        if (diff !== 0 && Math.abs(diff) < MIN_ZONE_GOTO_DIFF_MM) {
+          // Push outside [anchorMm - 4, anchorMm + 4] in the direction it was already offset
+          let candidate = diff > 0
+            ? anchorMm + MIN_ZONE_GOTO_DIFF_MM
+            : anchorMm - MIN_ZONE_GOTO_DIFF_MM;
+
+          if (candidate > MAX_CUT_GOTO_MM) candidate = anchorMm - MIN_ZONE_GOTO_DIFF_MM;
+          if (candidate < MIN_CUT_GOTO_MM) candidate = anchorMm + MIN_ZONE_GOTO_DIFF_MM;
+          zoneMm[z] = Math.max(MIN_CUT_GOTO_MM, Math.min(MAX_CUT_GOTO_MM, candidate));
+        }
+      }
+
+      // Second pass: ensure no two non-anchor zones ended up 1..4 mm apart from each other
+      const order = [changedZoneId, 1, 2, 3, 4, 5].filter((v, idx, arr) => arr.indexOf(v) === idx);
+      for (let i = 1; i < order.length; i++) {
+        const z = order[i];
+        let val = zoneMm[z];
+        let valid = false;
+        // Search outward from val (0, +1, -1, +2, -2, ...) for nearest valid goto mm
+        for (let step = 0; step <= MAX_CUT_GOTO_MM; step++) {
+          const offsets = step === 0 ? [0] : [step, -step];
+          for (const off of offsets) {
+            const test = val + off;
+            if (test < MIN_CUT_GOTO_MM || test > MAX_CUT_GOTO_MM) continue;
+            let conflict = false;
+            for (let j = 0; j < i; j++) {
+              const prevVal = zoneMm[order[j]];
+              if (test !== prevVal && Math.abs(test - prevVal) < MIN_ZONE_GOTO_DIFF_MM) {
+                conflict = true;
+                break;
+              }
+            }
+            if (!conflict) {
+              zoneMm[z] = test;
+              valid = true;
+              break;
+            }
+          }
+          if (valid) break;
+        }
+      }
+
+      // Write quantized, conflict-free values back to sliders and labels
+      for (let z = 1; z <= 5; z++) {
+        const inches = zoneMm[z] / 25.4;
+        const slider = document.getElementById(`len-${z}`);
+        const label = document.getElementById(`val-${z}`);
+        slider.value = inches.toFixed(2);
+        label.textContent = `${inches.toFixed(2)}" (${zoneMm[z]})`;
+      }
     }
 
     function applyPreset(presetKey) {
@@ -1678,16 +1784,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const map = { 1: p.top, 2: p.left, 3: p.right, 4: p.back, 5: p.nape };
       for (let z = 1; z <= 5; z++) {
         const slider = document.getElementById(`len-${z}`);
-        const label = document.getElementById(`val-${z}`);
         slider.value = map[z].toFixed(2);
-        label.textContent = `${map[z].toFixed(2)}"`;
       }
+      enforceMinimumZoneGotoSeparation(1);
+      syncConsumerSummaryFromSliders(true);
 
-      document.getElementById('pill-top').textContent = `${p.top.toFixed(2)}"`;
-      document.getElementById('pill-sides').textContent = `${p.left.toFixed(2)}"`;
-      document.getElementById('pill-back').textContent = `${p.back.toFixed(2)}"`;
-      document.getElementById('pill-nape').textContent = `${p.nape.toFixed(2)}"`;
       document.getElementById('active-preset-tag').textContent = `Preset: ${p.name}`;
+      if (activeCard) activeCard.classList.add('selected');
 
       dispatchActuatorCommandForZone(currentDetectedZone, true);
       updateTelemetry(currentDetectedZone);
@@ -1697,7 +1800,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       card.addEventListener('click', () => applyPreset(card.dataset.preset));
     });
 
-    function syncConsumerSummaryFromSliders() {
+    function syncConsumerSummaryFromSliders(keepPresetSelection = false) {
       const t = parseFloat(document.getElementById('len-1').value).toFixed(2);
       const l = parseFloat(document.getElementById('len-2').value).toFixed(2);
       const r = parseFloat(document.getElementById('len-3').value).toFixed(2);
@@ -1708,8 +1811,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('pill-sides').textContent = (l === r) ? `${l}"` : `${l}" / ${r}"`;
       document.getElementById('pill-back').textContent = `${b}"`;
       document.getElementById('pill-nape').textContent = `${n}"`;
-      document.getElementById('active-preset-tag').textContent = "Preset: Custom Fit";
-      document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+      if (!keepPresetSelection) {
+        document.getElementById('active-preset-tag').textContent = "Preset: Custom Fit";
+        document.querySelectorAll('.preset-card').forEach(c => c.classList.remove('selected'));
+      }
     }
 
     function updateTelemetry(zoneId) {
@@ -1728,13 +1833,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       if (zoneId >= 1 && zoneId <= 5) {
         const isMoving = Math.abs(targetStrokeMm - currentStrokeMm) > 1.0;
-        teleState.textContent = isMoving ? "ACTUATING STROKE..." : "BLADE ACTIVE";
+        const gotoVal = Math.round(getTargetLengthInches(zoneId) * 25.4);
+        teleState.textContent = isMoving ? "DUAL ACTUATING..." : "BLADE ACTIVE";
         teleState.className = isMoving ? "tele-val badge-move" : "tele-val badge-safe";
         statusHalo.material.color.setHex(0x10b981);
         matBlade.emissive.setHex(0x0284c7);
 
         safetyDot.className = "dot-safe";
-        safetyText.textContent = `Cutting ${zName} · Target Guard: ${getTargetLengthInches(zoneId).toFixed(2)}"`;
+        safetyText.textContent = `Cutting ${zName} · Dual Guard: ${getTargetLengthInches(zoneId).toFixed(2)}" (goto ${gotoVal})`;
       } else {
         teleState.textContent = "NO-CUT LOCKOUT";
         teleState.className = "tele-val badge-stop";
@@ -1742,7 +1848,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         matBlade.emissive.setHex(0x000000);
 
         safetyDot.className = "dot-stop";
-        safetyText.textContent = `Safety Pause (${zName}) · Blades Off & Retracted`;
+        safetyText.textContent = `Safety Pause (${zName}) · Blades Off & Dual Guard Extended (goto 40)`;
       }
 
       let trimmedCount = 0;
@@ -1780,17 +1886,35 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (didCut) updateHairGeometry();
     }
 
-    function moveClipperToSurface(hitPoint, faceNormal) {
+    function moveClipperToSurface(hitPoint, faceNormal, tangentVec = null, bypassDwell = false) {
       clipperPos.copy(hitPoint);
       clipperNormal.copy(faceNormal).normalize();
 
       endEffector.position.copy(clipperPos);
-      endEffector.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), clipperNormal);
+
+      if (tangentVec !== null) {
+        // Build full orthonormal 3D basis: +Y = shroud axis (clipperNormal), +X = blade roll tangent, +Z = cross(X, Y)
+        const yAxis = clipperNormal.clone();
+        const xAxis = tangentVec.clone().sub(yAxis.clone().multiplyScalar(tangentVec.dot(yAxis)));
+        if (xAxis.lengthSq() > 1e-6) {
+          xAxis.normalize();
+          const zAxis = new THREE.Vector3().crossVectors(xAxis, yAxis).normalize();
+          const basisMat = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
+          endEffector.quaternion.setFromRotationMatrix(basisMat);
+        } else {
+          endEffector.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), yAxis);
+        }
+      } else {
+        endEffector.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), clipperNormal);
+      }
 
       if (!activeVerts || !activeZones) return;
 
+      // Find closest vertex overall and closest vertex within the currently locked zone
       let bestDistSq = Infinity;
-      let detectedZone = 0;
+      let rawZone = 0;
+      let currentZoneBestDistSq = Infinity;
+
       for (let i = 0; i < activeZones.length; i++) {
         const dx = activeVerts[i * 3] - hitPoint.x;
         const dy = activeVerts[i * 3 + 1] - hitPoint.y;
@@ -1798,12 +1922,41 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const d2 = dx * dx + dy * dy + dz * dz;
         if (d2 < bestDistSq) {
           bestDistSq = d2;
-          detectedZone = activeZones[i];
+          rawZone = activeZones[i];
+        }
+        if (activeZones[i] === currentDetectedZone && d2 < currentZoneBestDistSq) {
+          currentZoneBestDistSq = d2;
         }
       }
 
-      currentDetectedZone = detectedZone;
-      dispatchActuatorCommandForZone(detectedZone);
+      // 1. Spatial Hysteresis: ignore boundary jitter unless the new zone is >= 5 mm closer
+      let candidateZone = rawZone;
+      if (!bypassDwell && rawZone !== currentDetectedZone && currentZoneBestDistSq < Infinity) {
+        const bestDist = Math.sqrt(bestDistSq);
+        const curZoneDist = Math.sqrt(currentZoneBestDistSq);
+        if (curZoneDist - bestDist < ZONE_HYSTERESIS_MM) {
+          candidateZone = currentDetectedZone;
+        }
+      }
+
+      // 2. Temporal Dwell Debounce: require candidate zone to hold steady for 160 ms
+      const nowMs = performance.now();
+      if (bypassDwell || candidateZone === currentDetectedZone) {
+        currentDetectedZone = candidateZone;
+        pendingZoneCandidate = -1;
+        pendingZoneSinceMs = 0;
+      } else {
+        if (pendingZoneCandidate !== candidateZone) {
+          pendingZoneCandidate = candidateZone;
+          pendingZoneSinceMs = nowMs;
+        } else if (nowMs - pendingZoneSinceMs >= ZONE_DWELL_MS) {
+          currentDetectedZone = candidateZone;
+          pendingZoneCandidate = -1;
+          pendingZoneSinceMs = 0;
+        }
+      }
+
+      dispatchActuatorCommandForZone(currentDetectedZone);
 
       if (!document.getElementById('toggle-speed').checked) {
         currentStrokeMm = targetStrokeMm;
@@ -1830,7 +1983,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const hit = hits[0];
         const worldNormal = hit.face.normal.clone().transformDirection(skullMesh.matrixWorld);
         suctionActive = true;
-        moveClipperToSurface(hit.point, worldNormal);
+        moveClipperToSurface(hit.point, worldNormal, null, false);
         return true;
       }
       return false;
@@ -1863,13 +2016,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     for (let z = 1; z <= 5; z++) {
       const slider = document.getElementById(`len-${z}`);
-      const label = document.getElementById(`val-${z}`);
       slider.addEventListener('input', () => {
-        label.textContent = `${parseFloat(slider.value).toFixed(2)}"`;
-        syncConsumerSummaryFromSliders();
-        if (currentDetectedZone === z) {
-          dispatchActuatorCommandForZone(z, true);
-        }
+        enforceMinimumZoneGotoSeparation(z);
+        syncConsumerSummaryFromSliders(false);
+        dispatchActuatorCommandForZone(currentDetectedZone, true);
+        updateTelemetry(currentDetectedZone);
       });
     }
 
@@ -1919,7 +2070,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           return;
         }
         const wp = guidedCutWaypoints[wpIdx];
-        moveClipperToSurface(wp.pos, wp.norm);
+        moveClipperToSurface(wp.pos, wp.norm, null, true);
         wpIdx += stepSize;
       }, 22);
     }

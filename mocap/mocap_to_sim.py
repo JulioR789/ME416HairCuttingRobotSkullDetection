@@ -1,4 +1,4 @@
-"""Stream the Flowbee's cutting point from Motive into the simulator (POST /api/mocap).
+"""Stream the Flowbee's cutting point and full 3D orientation (tilt + roll) into the simulator.
 
     python simulate_haircut.py                     # repo root, terminal 1 (serves http://127.0.0.1:8050)
     cd mocap
@@ -7,22 +7,6 @@
     python mocap_to_sim.py --print-only            # live, but only print (no simulator needed)
 
 Then tick "Mirror Clipper Mocap" in the simulator.
-
-Chain, per frame (all mm):
-    connector point (Flowbee body frame, calib/flowbee_connector.json)
-      -> world (Motive):             p_w = R_flowbee @ p + t_flowbee
-      -> glasses frame:              p_g = R_glasses^T @ (p_w - t_glasses)
-      -> skull mesh (STL) frame:     p_m = T_mesh_glasses @ [p_g, 1]   (calib/T_mesh_glasses.json)
-      -> simulator frame:            p_s = p_m - mean(STL vertices)    (simulate_haircut.py centers the STL)
-The point sent is the nearest point on the STL surface (the simulator places the clipper on the
-surface), with that face's outward normal; the true gap to the surface is printed. --no-snap sends
-the raw point instead.
-
-No pose is sent while either body is untracked or stale: the simulator treats every POST as
-valid, so the clipper simply stays where it was last seen.
-
-CAUTION: the simulator turns every received pose into an actuator command for that zone. If an
-ESP32 is connected with actuator mirroring on, these poses move real hardware.
 """
 import argparse
 import json
@@ -63,24 +47,59 @@ def load_transform(path, allow_invalid=False):
 
 
 def load_connector(path):
+    """Load cutting-face center, outward shroud axis (+Y in sim), and blade width roll axis (+X in sim)."""
     d = io.load_json(path)
-    return np.asarray(d["connector_body_mm"], float), int(d.get("rigid_body_id", 0)) or None
+    pt = np.asarray(d["connector_body_mm"], float)
+
+    # axis_body points into the cutting surface; negate so it points outward along the shroud (+Y)
+    raw_axis = np.asarray(d.get("axis_body", [0.0, -1.0, 0.0]), float)
+    norm = np.linalg.norm(raw_axis)
+    outward_axis = (-raw_axis / norm) if norm > 1e-6 else np.array([0.0, 1.0, 0.0])
+
+    # Extract blade width tangent vector (+X of connector part) from R_body_from_connector_part
+    if "R_body_from_connector_part" in d:
+        R_part = np.asarray(d["R_body_from_connector_part"], float)
+        raw_tangent = R_part[:, 0]
+    else:
+        raw_tangent = np.array([1.0, 0.0, 0.0])
+
+    # Orthonormalize tangent against outward_axis
+    raw_tangent = raw_tangent - np.dot(raw_tangent, outward_axis) * outward_axis
+    t_norm = np.linalg.norm(raw_tangent)
+    if t_norm < 1e-6:
+        fallback = np.array([1.0, 0.0, 0.0]) if abs(outward_axis[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        raw_tangent = np.cross(fallback, outward_axis)
+        t_norm = np.linalg.norm(raw_tangent)
+    tangent_axis = raw_tangent / t_norm
+
+    return pt, outward_axis, tangent_axis, int(d.get("rigid_body_id", 0)) or None
 
 
-def body_to_world(pos_mm, quat, p_body):
-    return Rotation.from_quat(quat).apply(p_body) + pos_mm
+def clipper_pose_in_sim(flowbee_pose, glasses_pose, connector_body, outward_axis_body, tangent_axis_body,
+                        T_mesh_glasses, sim_offset):
+    """Connector point, outward shroud normal, and blade roll tangent vector in simulator coordinates."""
+    R_fb = Rotation.from_quat(flowbee_pose[1])
+    R_gl_inv = Rotation.from_quat(glasses_pose[1]).inv()
+    R_mesh_gl = T_mesh_glasses[:3, :3]
 
-
-def world_to_body(pos_mm, quat, p_world):
-    return Rotation.from_quat(quat).inv().apply(np.asarray(p_world) - pos_mm)
-
-
-def clipper_in_sim(flowbee_pose, glasses_pose, connector_body, T_mesh_glasses, sim_offset):
-    """Connector point in simulator coordinates. Poses are (pos_mm (3,), quat xyzw (4,))."""
-    p_w = body_to_world(*flowbee_pose, connector_body)
-    p_g = world_to_body(*glasses_pose, p_w)
+    # Position chain
+    p_w = R_fb.apply(connector_body) + flowbee_pose[0]
+    p_g = R_gl_inv.apply(p_w - glasses_pose[0])
     p_m = (T_mesh_glasses @ np.append(p_g, 1.0))[:3]
-    return p_m - sim_offset
+    p_s = p_m - sim_offset
+
+    # Outward shroud normal (+Y)
+    v_m = R_mesh_gl @ R_gl_inv.apply(R_fb.apply(outward_axis_body))
+    v_norm = np.linalg.norm(v_m)
+    n_s = (v_m / v_norm) if v_norm > 1e-6 else np.array([0.0, 1.0, 0.0])
+
+    # Blade width tangent (+X) for roll/twist orientation
+    t_m = R_mesh_gl @ R_gl_inv.apply(R_fb.apply(tangent_axis_body))
+    t_m = t_m - np.dot(t_m, n_s) * n_s
+    t_norm = np.linalg.norm(t_m)
+    t_s = (t_m / t_norm) if t_norm > 1e-6 else np.array([1.0, 0.0, 0.0])
+
+    return p_s, n_s, t_s
 
 
 def snap_to_surface(mesh, sim_offset, p_sim):
@@ -94,10 +113,16 @@ def snap_to_surface(mesh, sim_offset, p_sim):
 
 
 # ------------------------------------------------------------- sending ---
-def post_pose(url, p, n, timeout=0.5):
-    body = json.dumps({"x": round(float(p[0]), 2), "y": round(float(p[1]), 2), "z": round(float(p[2]), 2),
-                       "nx": round(float(n[0]), 4), "ny": round(float(n[1]), 4),
-                       "nz": round(float(n[2]), 4)}).encode()
+def post_pose(url, p, n, t_vec=None, timeout=0.5):
+    payload = {
+        "x": round(float(p[0]), 2), "y": round(float(p[1]), 2), "z": round(float(p[2]), 2),
+        "nx": round(float(n[0]), 4), "ny": round(float(n[1]), 4), "nz": round(float(n[2]), 4),
+    }
+    if t_vec is not None:
+        payload["tx"] = round(float(t_vec[0]), 4)
+        payload["ty"] = round(float(t_vec[1]), 4)
+        payload["tz"] = round(float(t_vec[2]), 4)
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(url.rstrip("/") + "/api/mocap", data=body,
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -117,7 +142,10 @@ def demo_points(mesh, sim_offset, t):
     d = np.array([np.cos(el) * np.cos(az), np.sin(el), np.cos(el) * np.sin(az)])
     i = int(np.argmax(v @ d))
     n = np.asarray(mesh.vertex_normals[i], float)
-    return v[i], n
+    ref = np.array([0.0, 1.0, 0.0]) if abs(n[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    tang = np.cross(ref, n)
+    tang /= np.linalg.norm(tang)
+    return v[i], n, tang
 
 
 # ----------------------------------------------------------------- main ---
@@ -130,6 +158,8 @@ def main(argv=None):
     ap.add_argument("--sim", default="http://127.0.0.1:8050", help="simulator URL")
     ap.add_argument("--rate", type=float, default=20.0, help="poses per second sent (sim polls at 10 Hz)")
     ap.add_argument("--no-snap", action="store_true", help="send the raw point instead of the nearest surface point")
+    ap.add_argument("--surface-normal", action="store_true",
+                    help="align cutter perpendicular to skull surface instead of Flowbee physical tilt")
     ap.add_argument("--demo", action="store_true", help="no Motive: sweep a fake clipper over the head")
     ap.add_argument("--print-only", action="store_true", help="do not POST, just print")
     ap.add_argument("--seconds", type=float, default=0, help="stop after this long (0 = until Ctrl+C)")
@@ -144,7 +174,9 @@ def main(argv=None):
     live = None
     if not args.demo:
         T = load_transform(args.transform or os.path.join(calib, "T_mesh_glasses.json"), args.allow_invalid)
-        conn, conn_rb = load_connector(args.connector or os.path.join(calib, "flowbee_connector.json"))
+        conn, conn_axis, conn_tang, conn_rb = load_connector(
+            args.connector or os.path.join(calib, "flowbee_connector.json")
+        )
         gid, fid = io.rb_id(cfg, "glasses"), io.rb_id(cfg, "flowbee")
         if conn_rb and conn_rb != fid:
             print(f"WARNING: connector file was made for rigid body {conn_rb}, config flowbee is {fid}")
@@ -163,7 +195,7 @@ def main(argv=None):
         while not args.seconds or time.time() - t0 < args.seconds:
             tick = time.time()
             if args.demo:
-                p, nrm = demo_points(mesh, offset, tick - t0)
+                p, nrm, tang = demo_points(mesh, offset, tick - t0)
                 gap = 0.0
             else:
                 with live.lock:
@@ -187,20 +219,21 @@ def main(argv=None):
                     time.sleep(period)
                     continue
                 lost_reason = None
-                raw = clipper_in_sim(f_pose, g_pose, conn, T, offset)
-                p_s, nrm, gap = snap_to_surface(mesh, offset, raw)
-                p = raw if args.no_snap else p_s
+                raw_p, tool_nrm, tang = clipper_pose_in_sim(f_pose, g_pose, conn, conn_axis, conn_tang, T, offset)
+                p_s, surf_nrm, gap = snap_to_surface(mesh, offset, raw_p)
+                p = raw_p if args.no_snap else p_s
+                nrm = surf_nrm if args.surface_normal else tool_nrm
 
             if not args.print_only:
                 try:
-                    post_pose(args.sim, p, nrm)
+                    post_pose(args.sim, p, nrm, tang)
                     sent += 1
                 except (urllib.error.URLError, OSError) as e:
                     print(f"[sim] cannot reach {args.sim}: {e}. Is simulate_haircut.py running?")
                     time.sleep(1.0)
             if tick - last_print > 1.0:
                 last_print = tick
-                print(f"clipper {np.round(p, 1)} mm  normal {np.round(nrm, 2)}  gap to boundary "
+                print(f"clipper {np.round(p, 1)} mm  tilt_axis {np.round(nrm, 2)}  gap to boundary "
                       f"{gap:+.1f} mm  sent {sent}")
             time.sleep(max(0.0, period - (time.time() - tick)))
     except KeyboardInterrupt:
