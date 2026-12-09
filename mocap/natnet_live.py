@@ -19,6 +19,37 @@ COLUMNS = ["recv_time_unix_s", "frame", "motive_timestamp_s", "rb_id",
            "x_m", "y_m", "z_m", "qx", "qy", "qz", "qw",
            "tracking_valid", "mean_marker_error_m"]
 
+# One row per rigid-body marker per frame, from Motive's labeled-marker stream (needs
+# Motive > Streaming > "Labeled Markers" on). Motive labels a rigid body's markers with
+# model_id = the rigid body's Streaming ID and marker = 1..N in the body's definition order
+# (the same numbering as request_rigid_body_descriptions and Motive's Constraints list).
+# visible = 0 when Motive flags the marker occluded (its position is then the body's
+# model-solved guess). A marker missing from the frame entirely is also hidden.
+MARKER_COLUMNS = ["recv_time_unix_s", "frame", "rb_id", "marker", "visible",
+                  "x_m", "y_m", "z_m", "residual_mm", "param"]
+
+
+def format_marker_row(row):
+    recv, frame, rb_id, marker, visible, x, y, z, resid, param = row
+    return [f"{recv:.6f}", frame, rb_id, marker, visible,
+            f"{x:.6f}", f"{y:.6f}", f"{z:.6f}", f"{resid:.3f}", param]
+
+
+def marker_rows(mocap, recv, frame):
+    """Labeled markers that belong to an asset (model_id > 0) -> MARKER_COLUMNS rows."""
+    lm = getattr(mocap, "labeled_marker_data", None)
+    out = []
+    for m in (getattr(lm, "labeled_marker_list", None) or []):
+        model_id, marker = m.id_num >> 16, m.id_num & 0xFFFF
+        if model_id <= 0:
+            continue
+        param = int(m.param)
+        x, y, z = m.pos
+        # The SDK already converts the residual to mm (x1000) when decoding.
+        out.append([recv, frame, model_id, marker, 0 if param & 0x01 else 1,
+                    x, y, z, float(m.residual), param])
+    return out
+
 
 def format_row(row):
     """Row (numbers) -> list of strings for csv.writer, same precision as the logger."""
@@ -77,12 +108,16 @@ class LiveMocap:
     """Keeps the newest pose of every rigid body and can record rows on demand.
 
     on_row(row) is an optional extra callback (the logger uses it to write CSV).
+    on_markers(rows) is called once per frame with that frame's rigid-body marker rows
+    (MARKER_COLUMNS), if given.
     client_factory lets the tests swap in a fake NatNet client (default: make_natnet_client).
     """
 
-    def __init__(self, server, client, multicast=False, on_row=None, client_factory=None):
+    def __init__(self, server, client, multicast=False, on_row=None, client_factory=None,
+                 on_markers=None):
         self.server, self.client_ip, self.multicast = server, client, multicast
         self.on_row = on_row
+        self.on_markers = on_markers    # optional: called with this frame's marker rows
         self.client_factory = client_factory
         self.lock = threading.Lock()
         self.latest = {}          # rb_id -> newest row
@@ -151,6 +186,8 @@ class LiveMocap:
                     self._recording.append(row)
                 if self.on_row is not None:
                     self.on_row(row, self.frames)
+            if self.on_markers is not None:
+                self.on_markers(marker_rows(mocap, recv, frame))
 
     # ---- recording helpers --------------------------------------------------
     def start_recording(self):

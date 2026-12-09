@@ -1,7 +1,8 @@
 """Register the head mesh (safe_skull_boundary.stl frame) to the glasses rigid body.
 
-Needs: the calibration stick (rigid_bodies.pointer, pointer_tip_mm and probe_radius in config.yaml),
-the other rigid body IDs in config.yaml, and mesh landmarks (python landmarks.py).
+Needs: the pointer tool's tip file (pointer_tools: in config.yaml, made by pivot_calibrate.py),
+rigid body IDs in config.yaml, and mesh landmarks (python landmarks.py).
+The probe (tip ball) radius comes from the pointer tool and is stored in each session.
 
 Commands (from this folder, Anaconda python):
   python register_mocap.py collect            # live: touch landmarks, trace skin, then solve
@@ -96,9 +97,66 @@ def points_in_glasses(rows_or_tracks, glasses_id, pointer_id, tip_body):
     return pts
 
 
-def probe_radius(cfg):
-    """Pointer ball radius in mm (0 = sharp tip)."""
-    return float(cfg["registration"].get("probe_radius") or 0.0)
+def probe_radius(cfg, sess=None):
+    """Pointer ball radius in mm (0 = sharp tip), in this order:
+      1. the radius recorded in the session (sessions from now on store it),
+      2. registration.probe_radius in config.yaml, if set (an explicit override),
+      3. pointer_tools: the tool whose Streaming ID matches the session's pointer (old sessions),
+         or else the tool rigid_bodies: pointer: names."""
+    if sess and sess.get("probe_radius_mm") is not None:
+        return float(sess["probe_radius_mm"])
+    r = cfg["registration"].get("probe_radius")
+    if r is not None:
+        return float(r)
+    tool = io.pointer_tool(cfg, sess.get("pointer_id")) if sess else {}
+    if sess and not tool:
+        print(f"WARNING: no pointer_tools entry has Streaming ID {sess.get('pointer_id')} (this session's "
+              "pointer); using the configured pointer's probe radius.")
+    tool = tool or io.pointer_tool(cfg)
+    return float(tool.get("probe_radius_mm") or 0.0)
+
+
+def default_tip_file(cfg):
+    """The configured pointer tool's tip file, else calib/pointer_tip.json."""
+    t = io.pointer_tool(cfg).get("tip_file")
+    return t or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
+
+
+def check_pointer_body(live, pid, tool, tip_info=None):
+    """Check Motive's body pid against the configured pointer tool. Warns on a wrong name, or (for a
+    tool whose tip is the body origin) no marker at the origin. Stops if the tip file was made from a
+    different marker layout (body re-created or pivot moved since), because the tip would be wrong."""
+    from natnet_live import request_rigid_body_descriptions
+    try:
+        bodies = request_rigid_body_descriptions(live)
+    except (SystemExit, Exception) as e:          # a check only: never stop collect
+        print(f"  (could not read Motive's rigid body definitions, skipping the pointer check: {e})")
+        return
+    b = bodies.get(pid)
+    if b is None:
+        print(f"WARNING: Motive has no rigid body with Streaming ID {pid}.")
+        return
+    want = tool.get("motive_name")
+    if want and b["name"] != want:
+        print(f"WARNING: Streaming ID {pid} is '{b['name']}' in Motive, but config.yaml expects "
+              f"'{want}' for the {tool.get('name', 'pointer')}.")
+    now = np.array(b["markers_m"]) * 1000.0
+    saved = (tip_info or {}).get("markers_body_mm")
+    if saved is not None:
+        saved = np.asarray(saved, float)
+        if saved.shape != now.shape or np.abs(saved - now).max() > 1.0:
+            nm = tool.get("name", "pointer")
+            raise SystemExit(f"'{b['name']}' in Motive no longer matches the marker layout its tip file was "
+                             f"made from (body re-created, or its pivot moved). Re-run: "
+                             f"python pivot_calibrate.py --name {nm} --from-motive")
+    if tool.get("tip_at_origin"):
+        d = np.linalg.norm(now, axis=1)
+        if d.size and d.min() > 1.0:
+            print(f"WARNING: no marker of '{b['name']}' is at its origin (nearest {d.min():.1f} mm). The "
+                  "tip is taken as the origin: set the pivot on the tip marker in Motive.")
+        elif d.size:
+            print(f"  {tool.get('name', 'pointer')} '{b['name']}': tip marker is at the origin "
+                  f"({d.min():.2f} mm), {len(d)} markers.")
 
 
 def load_mesh_inputs(cfg):
@@ -199,7 +257,7 @@ def finish_registration(touched, trace, mesh_lms, skin, cfg, sess, session_dir, 
                        with_scale=rc.get("fit_scale", True), flag_mm=rc["landmark_flag_mm"],
                        icp_iterations=rc["icp_iterations"], max_dist_mm=rc["icp_max_dist_mm"],
                        anchor_weight=rc.get("landmark_anchor_weight", 0.5), weights=weights,
-                       probe_radius=probe_radius(cfg))
+                       probe_radius=probe_radius(cfg, sess))
     lm = res["landmark_fit"]
     if res["probe_radius_mm"] > 0:
         print(f"\nBall probe: radius {res['probe_radius_mm']:g} mm. Recorded points are ball centers, fitted "
@@ -231,6 +289,10 @@ def finish_registration(touched, trace, mesh_lms, skin, cfg, sess, session_dir, 
         print(f"   surface RMS {icp['rms_mm']:.2f} mm (all points {icp['rms_all_mm']:.2f} mm), "
               f"mean signed distance {icp['mean_signed_mm']:+.2f} mm (+ = outside the "
               f"{'ball-center surface' if res['probe_radius_mm'] > 0 else 'skin mesh'})")
+    elif rc["icp_iterations"] <= 0:
+        print("\n2) ICP skipped (icp_iterations is 0 in config.yaml); using the landmark fit only.")
+        print("   !! WARNING: ICP off: trace not checked against landmarks, "
+              "a 12-05 style bad session would be saved.")
     else:
         print("\n2) ICP skipped (fewer than 10 traced points); using the landmark fit only.")
 
@@ -397,13 +459,24 @@ def collect(cfg, args):
     from natnet_live import LiveMocap
     rc, n = cfg["registration"], cfg["natnet"]
     gid, pid = io.rb_id(cfg, "glasses", args.glasses_id), io.rb_id(cfg, "pointer", args.pointer_id)
-    tip, tip_file = pointer_tip(cfg, pid, args.tip)
+    tool = io.pointer_tool(cfg, pid) or io.pointer_tool(cfg)
+    tip_file = args.tip or tool.get("tip_file") or default_tip_file(cfg)
+    if not os.path.exists(tip_file):
+        nm = tool.get("name", "pointer")
+        raise SystemExit(f"No tip calibration at {tip_file}. Run: python pivot_calibrate.py --name {nm} "
+                         f"--from-motive  (tip = a marker / the body origin) or --live 20 (pivoting)")
+    tip, tip_info = load_tip(tip_file)
+    r = cfg["registration"].get("probe_radius")
+    r = float(r) if r is not None else float(tool.get("probe_radius_mm") or 0.0)
+    print(f"Pointer: {tool.get('name', 'pointer')} (Streaming ID {pid}), tip {np.round(tip, 2)} mm in its "
+          f"body frame ({os.path.basename(tip_file)}), probe radius {r:g} mm")
     mesh_lms, skin, lm_path, mesh_path = load_mesh_inputs(cfg)
 
     session_dir = os.path.join(io.cfg_path(cfg, "sessions_dir"), time.strftime("reg_%Y%m%d_%H%M%S"))
     os.makedirs(session_dir, exist_ok=True)
-    sess = {"glasses_id": gid, "pointer_id": pid, "tip_body_mm": tip.tolist(),
-            "pointer_tip_file": tip_file, "created": io.timestamp(),
+    sess = {"glasses_id": gid, "pointer_id": pid, "pointer_name": tool.get("name"),
+            "probe_radius_mm": r, "tip_body_mm": tip.tolist(),
+            "pointer_tip_file": os.path.abspath(tip_file), "created": io.timestamp(),
             "landmarks": {}, "trace": []}
 
     live = LiveMocap(n["server"], n["client"], n.get("multicast", False)).start()
@@ -411,7 +484,8 @@ def collect(cfg, args):
         missing = live.wait_for_bodies([gid, pid])
         if missing:
             raise SystemExit(f"Rigid body ID(s) {missing} not tracked. Check Motive and config.yaml.")
-        print(f"Tracking glasses {gid} and stick {pid}. Session folder: {session_dir}")
+        check_pointer_body(live, pid, tool, tip_info)
+        print(f"Tracking glasses {gid} and pointer {pid}. Session folder: {session_dir}")
         print(SIDE_NOTE)
         touched = {}
         for name in [n for n in rc["landmark_order"] if n not in args.skip]:
@@ -444,12 +518,11 @@ def verify(cfg, args):
     T_path = args.transform or os.path.join(io.cfg_path(cfg, "calib_dir"), "T_mesh_glasses.json")
     Td = io.load_json(T_path)
     T = np.asarray(Td["T_mesh_glasses"], float)
-    gid = io.rb_id(cfg, "glasses", args.glasses_id)
-    if Td.get("glasses_id") != gid:
-        raise SystemExit(f"{T_path} was made with the old rigid body IDs (glasses {Td.get('glasses_id')}, "
-                         f"now {gid}). Redo the registration: python register_mocap.py collect")
+    gid = io.rb_id(cfg, "glasses", args.glasses_id or Td.get("glasses_id"))
     pid = io.rb_id(cfg, "pointer", args.pointer_id)
-    tip, _ = pointer_tip(cfg, pid, args.tip)
+    tool = io.pointer_tool(cfg, pid) or io.pointer_tool(cfg)
+    tip_file = args.tip or tool.get("tip_file") or default_tip_file(cfg)
+    tip, _ = load_tip(tip_file)
     mesh_lms, skin, _, _ = load_mesh_inputs(cfg)
     if args.landmark not in mesh_lms:
         raise SystemExit(f"Unknown landmark {args.landmark}; have {sorted(mesh_lms)}")
@@ -486,10 +559,10 @@ def verify(cfg, args):
     if not ok:
         print(f"WARNING: {why}")
     q = io.apply_T(T, p)
-    r = probe_radius(cfg)
-    r_saved = Td.get("probe_radius_mm")
-    if r_saved is not None and abs(r_saved - r) > 1e-6:
-        print(f"WARNING: config probe_radius is {r:g} mm but the registration was solved with {r_saved:g} mm.")
+    # The pointer used now may differ from the one used to register (T doesn't depend on it).
+    r = cfg["registration"].get("probe_radius")
+    r = float(r) if r is not None else float(tool.get("probe_radius_mm") or 0.0)
+    print(f"Pointer: {tool.get('name', 'pointer')} (Streaming ID {pid}), probe radius {r:g} mm")
     s = float(np.cbrt(np.linalg.det(T[:3, :3])))
     off = s * r                                   # ball radius in the mesh frame
     target = reg.offset_landmarks({args.landmark: mesh_lms[args.landmark]}, skin, off)[args.landmark]
@@ -513,10 +586,11 @@ def check_session(session_dir, cfg, tip_file=None, skip=()):
     full (landmarks + ICP) solution. Writes <session>/check/*.png; never saves a transform."""
     import reg_plot
     rc = cfg["registration"]
-    touched, trace, _ = load_session(session_dir, cfg, tip_file, skip)
+    touched, trace, sess = load_session(session_dir, cfg, tip_file, skip)
     mesh_lms, skin, _, _ = load_mesh_inputs(cfg)
     names = [n for n in rc["landmark_order"] if n not in skip and n in touched]
-    r = probe_radius(cfg)
+    r = probe_radius(cfg, sess)
+    print(f"Probe radius {r:g} mm")
     res = reg.register(touched, trace, mesh_lms, skin, names=names,
                        with_scale=rc.get("fit_scale", True), flag_mm=rc["landmark_flag_mm"],
                        icp_iterations=rc["icp_iterations"], max_dist_mm=rc["icp_max_dist_mm"],
@@ -561,7 +635,7 @@ def main(argv=None):
     v.add_argument("--csv", help="use a recorded CSV instead of live data")
     v.add_argument("--transform", help="T_mesh_glasses.json (default calib/)")
     for p in (c, s, v):
-        p.add_argument("--tip", help="stick tip JSON (default: pointer_tip_mm in config.yaml; "
+        p.add_argument("--tip", help="pointer tip JSON (default: the pointer tool's tip_file in config.yaml; "
                                      "solve defaults to the tip stored in the session)")
     for p in (c, v):
         p.add_argument("--glasses-id", type=int)

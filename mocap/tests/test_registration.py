@@ -389,11 +389,12 @@ def test_ball_probe_solve_and_verify(tmp_path, mesh_dir, cfg_file):
 
 
 # ------------------------------------------------- final-result save checks ---
-def test_trace_disagreeing_with_landmarks_is_not_saved(tmp_path, mesh_dir, cfg_file, capsys):
+ICP_OFF_WARNING = "ICP off: trace not checked against landmarks"
+
+
+def make_disagreeing_session(mesh_dir, session, rng):
     """Like session reg_20261205_152629: landmarks fine, but the trace says the head is turned
-    ~15 deg differently. The landmark fit alone passes; the final result must be refused."""
-    rng = np.random.default_rng(40)
-    session = str(tmp_path / "sessions_dir" / "reg_disagree")
+    ~15 deg differently."""
     make_session(mesh_dir, session, rng)
     sess = io.load_json(os.path.join(session, "session.json"))
     # re-write the trace with every glasses-frame point turned 15 deg about the tragus axis
@@ -404,8 +405,16 @@ def test_trace_disagreeing_with_landmarks_is_not_saved(tmp_path, mesh_dir, cfg_f
     for f in sess["trace"]:
         pts = (to_glasses(head_points(skin, 600, rng), SESSION_S) - c) @ Rbad.T + c
         io.write_rows_csv(os.path.join(session, f), touch_rows(pts, TIP, 22, 5, rng))
+
+
+def test_trace_disagreeing_with_landmarks_is_not_saved(tmp_path, mesh_dir, cfg_file, capsys):
+    """The landmark fit alone passes; with ICP on, the final result must be refused."""
+    rng = np.random.default_rng(40)
+    session = str(tmp_path / "sessions_dir" / "reg_disagree")
+    make_disagreeing_session(mesh_dir, session, rng)
     res = register_mocap.main(["--config", cfg_file, "solve", session])
     text = capsys.readouterr().out
+    assert ICP_OFF_WARNING not in text
     assert not res["landmark_fit"]["flagged"]                           # the landmark fit alone looks fine
     lo, hi = 0.97, 1.03
     assert lo <= res["landmark_fit"]["s"] <= hi
@@ -413,6 +422,28 @@ def test_trace_disagreeing_with_landmarks_is_not_saved(tmp_path, mesh_dir, cfg_f
     failed = {name for name, _, _, ok, _ in res["checks"] if not ok}
     assert failed & {"icp_rotation_deg", "icp_rms_mm"} or any(f.startswith("final_residual_") for f in failed)
     assert not os.path.exists(tmp_path / "calib_dir" / "T_mesh_glasses.json")
+
+
+@pytest.mark.known_limitation
+def test_known_limitation_icp_off_saves_a_disagreeing_trace(tmp_path, mesh_dir, cfg_file, capsys):
+    """KNOWN LIMITATION, not desired behaviour: with icp_iterations: 0 the trace is never compared
+    with the landmarks, so the same bad session that the test above refuses IS saved. The solve only
+    warns. If this test starts failing because the session is refused, the limitation is fixed:
+    change it to expect that."""
+    import yaml
+    with open(cfg_file) as f:
+        cfg = yaml.safe_load(f)
+    cfg["registration"]["icp_iterations"] = 0
+    with open(cfg_file, "w") as f:
+        yaml.safe_dump(cfg, f)
+    rng = np.random.default_rng(40)
+    session = str(tmp_path / "sessions_dir" / "reg_disagree_icp_off")
+    make_disagreeing_session(mesh_dir, session, rng)
+    res = register_mocap.main(["--config", cfg_file, "solve", session])
+    text = capsys.readouterr().out
+    assert res["icp"] is None
+    assert res["saved"] and os.path.exists(tmp_path / "calib_dir" / "T_mesh_glasses.json")
+    assert ICP_OFF_WARNING in text
 
 
 def test_good_session_passes_all_final_checks(tmp_path, mesh_dir, cfg_file):

@@ -1,0 +1,43 @@
+{
+  "rb_id": 23,
+  "tip_body_mm": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "pivot_world_mm": null,
+  "tip_length_mm": 0.0,
+  "rms_mm": null,
+  "warnings": [],
+  "name": "stick",
+  "source": "Motive rigid body definition: center of marker 5 of 5 (at the rigid body origin (0.27 mm away): Motive's pivot is on the tip ball) of rigid body 23 'CalibrationStick'; no pivot calibration",
+  "markers_body_mm": [
+    [
+      -257.5829,
+      80.8406,
+      50.7017
+    ],
+    [
+      -232.9506,
+      104.0038,
+      -63.1769
+    ],
+    [
+      -150.2335,
+      105.1776,
+      43.2427
+    ],
+    [
+      -167.3334,
+      35.6307,
+      -21.2421
+    ],
+    [
+      -0.1931,
+      0.1854,
+      -0.0208
+    ]
+  ],
+  "timestamp": "2026-12-07T17:55:17",
+  "frame": "Motive rigid-body frame of this body (re-read if the body is re-created or its pivot is moved in Motive)"
+}

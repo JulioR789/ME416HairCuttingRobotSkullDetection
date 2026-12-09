@@ -6,11 +6,22 @@ and stream the Flowbee's cutting point into the simulator (`../simulate_haircut.
 
 ## Status (read first)
 
-* **The calibration stick (rigid body 23) is now the registration pointer**; the Flowbee (24) is only tracked for the clipper.
+* **The calibration stick is the pointer.** Motive body 23 'CalibrationStick'
+  (`rigid_bodies: pointer: stick`): 5 markers, Motive's pivot on the tip marker (marker 5), so the
+  tip is the body origin (`calib/stick_tip.json`, from `pivot_calibrate.py --name stick --from-motive`).
+  9.3 mm tip marker, probe radius 4.65 mm. The Flowbee marker tree (body 24, tip on marker 3,
+  15.6 mm ball, radius 7.8) is still set up in `pointer_tools: flowbee`; set `pointer: flowbee`
+  to use it instead. The probe radius follows the pointer automatically and is stored in each session.
+* **Head mesh: Bennet1.** `meshes/bennet1/` is fit_skull.py's output for Bennet1's photos
+  (2026-12-07: `safe_skull_boundary.stl`, +3 mm scalp offset, with its clicks and SDF metadata);
+  `calib/bennet1/` holds the landmarks and un-offset skin mesh `landmarks.py` made from it.
+  `config.yaml` points at these. For another person, fit their photos with `../fit_skull.py`, point
+  `paths.boundary_stl` at the new STL (and `paths.landmarks` / `paths.skin_mesh` at new files), and re-run `landmarks.py`.
 * **Registration is provisional.** With the Flowbee as the pointer its markers sit next to the
   glasses' markers and Motive confused them; the last registration failed its quality checks.
-  Treat any skull <-> glasses alignment made with the Flowbee as approximate.
-* The glasses body (30) has two nearly equal marker distances (1-3 = 37.19, 1-4 = 37.22 mm),
+  Treat any skull <-> glasses alignment made with the Flowbee as approximate, and redo it with the stick.
+* The glasses body (SafetyGlasses, Streaming ID 30; 23 before 2026-12-07) still has two nearly equal
+  marker distances (now 1-2 = 36.73, 2-3 = 36.68 mm; before 1-3 = 37.19, 1-4 = 37.22 mm),
   which hurts its tracking; marker 4 is being moved outward.
 
 ## Setup
@@ -71,8 +82,8 @@ that was hidden, then called `sys.exit(1)`, so the tools exited silently with co
 ## 0. Set the rigid body IDs
 
 In Motive, select each rigid body and copy its **Streaming ID** into `config.yaml` →
-`rigid_bodies` (`glasses`, `flowbee`, `pointer`). They are set for the current lab setup
-(glasses 30, Flowbee 24, pointer 23 = the calibration stick); re-check them whenever a body is re-created.
+`rigid_bodies` (`glasses`, `flowbee`, `stick`, `pointer`). They are set for the current lab setup
+(glasses 30, Flowbee 24, stick 23, pointer = the stick); re-check them whenever a body is re-created.
 An ID set to `null` makes a tool stop and ask rather than guess. ID 22 was only the test body, so don't copy it in for
 the glasses. Every command also accepts `--id`.
 
@@ -162,11 +173,15 @@ Needs `calib\pointer_tip.json` (step 1) and the files from step 2.
 **Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (the stick's is 9.3 mm,
 radius 4.65 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
 cup or countersink rather than a sharp dimple. The recorded points then sit one radius off
-the skin. Set `registration.probe_radius` in `config.yaml` (4.65 for the stick; **0** for a sharp
-tip). `solve`, `collect` and `verify` then fit the ball centers to the skin mesh offset
-outward along its normals by the radius, both for the landmarks and for ICP. The offset is
-scale x radius in the mesh frame. The radius is saved in `T_mesh_glasses.json`, and
-`verify` warns if the config's radius differs. `verify` reports the gap between the ball
+the skin. The radius is `probe_radius_mm` of the pointer's entry under `pointer_tools:` in
+`config.yaml` (**0** for a sharp tip); `registration.probe_radius`, if set to a number,
+overrides it. `collect` stores the radius in `session.json`, so `solve`, `check` and
+`reg_view.py` replay each session with the radius it was recorded with (older sessions are
+matched to a tool by their pointer's Streaming ID). The ball centers are fitted to the skin
+mesh offset outward along its normals by the radius, both for the landmarks and for ICP. The
+offset is scale x radius in the mesh frame. The radius is saved in `T_mesh_glasses.json`.
+`collect` also checks the pointer's Motive name and, for `tip_at_origin` tools, that a marker
+sits at the body origin. `verify` reports the gap between the ball
 surface and the skin (0 = resting on it).
 - In skin folds tighter than the ball (inside the ear, beside the nostrils) the ball can't
   reach the surface; ICP's outlier rejection drops those points, but trace on smooth,
@@ -267,6 +282,45 @@ landmark (2x for down-weighted ones); ICP rotated no more than `max_icp_rotation
 from the landmark-only solution; and the surface RMS is at most `max_icp_rms_mm`. Before
 this, only the landmark fit was checked, so a result whose surface fit had rotated 18 deg
 away from the landmarks was saved (session `reg_20261205_152629`).
+
+### Error view (interactive, `reg_view.py`)
+
+```
+python reg_view.py                                              # newest session with a trace
+python reg_view.py sessions\reg_20261206_133022                    # radius from the session
+python reg_view.py --transform calib\T_mesh_glasses.json         # judge a saved transform
+```
+
+Writes `<session>\check\error_view.html` (self-contained, opens in any browser) and opens it:
+
+* **3D view** (rotate/zoom): the skin mesh with every traced point (ball center) colored by
+  its signed distance to the ball-center surface. White = on target, red = outside (gap),
+  blue = inside. Black lines join points more than 2 mm off (`--vec-mm`) to the surface;
+  orange lines join each touched landmark to its mesh target, labelled in mm. Buttons
+  switch between the landmark-only and final solutions.
+* **Histogram** of signed distance for both solutions.
+* **Time plot** of every trace sample's signed distance with the glasses' and pointer's
+  Motive marker error on the same axis, to tell tracking glitches (spikes that line up)
+  from a registration shift/rotation (red on one side, blue on the other) or a steady
+  offset (one colour everywhere: wrong probe radius or scale).
+
+The probe radius comes from the session (or its pointer tool); `--probe-radius` overrides it.
+It never saves a transform.
+
+### Marker visibility (`mocap_logger.py` + `marker_check.py`)
+
+`mocap_logger.py` also writes `logs\mocap_<time>_markers.csv`: one row per rigid-body
+marker per frame (marker 1..N in Motive's order, visible 0/1, position, residual). Turn on
+Motive > Streaming > **Labeled Markers**. Then
+
+```
+python marker_check.py logs\mocap_<time>.csv            # glasses; --id N for another body
+```
+
+flags frames with orientation jumps > 5 deg, marker error > 1 mm, or ~180 deg flips, and
+compares which markers were hidden in bad vs good frames. For the glasses as defined before 2026-12-07 (then body 23),
+marker 2 hidden lets Motive fit markers 1, 3, 4 with 3 and 4 swapped (a 180 deg flip with
+~0 error), because 1-3 and 1-4 are both ~37.2 mm.
 
 ### Verify
 

@@ -38,14 +38,56 @@ def cfg_path(cfg, key):
 
 
 def rb_id(cfg, name, override=None):
-    """Rigid body ID from config.yaml (or the --id override)."""
+    """Rigid body ID from config.yaml (or the --id override).
+
+    An entry may name another entry instead of giving a number (pointer: stick), which is
+    followed to that entry's Streaming ID."""
     if override is not None:
         return override
-    rid = cfg.get("rigid_bodies", {}).get(name)
+    rbs = cfg.get("rigid_bodies", {}) or {}
+    key, rid, seen = name, rbs.get(name), {name}
+    while isinstance(rid, str):
+        if rid in seen or rid not in rbs:
+            raise SystemExit(f"rigid_bodies: {key}: {rid!r} in config.yaml is neither a Streaming ID nor "
+                             f"another entry ({', '.join(k for k in rbs if k != key)}).")
+        seen.add(rid)
+        key, rid = rid, rbs[rid]
     if rid is None:
-        raise SystemExit(f"No rigid body ID for '{name}'. Set rigid_bodies: {name}: <Streaming ID> "
+        via = f" ('{name}' is set to '{key}')" if key != name else ""
+        raise SystemExit(f"No rigid body ID for '{key}'{via}. Set rigid_bodies: {key}: <Streaming ID> "
                          f"in config.yaml, or pass --id.")
     return int(rid)
+
+
+def tool_path(cfg, p):
+    """A path from config.yaml outside paths: (relative to config.yaml)."""
+    return p if (p is None or os.path.isabs(p)) else os.path.join(cfg["_dir"], p)
+
+
+def pointer_tool(cfg, pointer_id=None):
+    """The pointer tool's settings from config.yaml pointer_tools: (probe radius, tip file, Motive name).
+
+    pointer_id given (e.g. from an old session): the tool whose Streaming ID matches it.
+    Otherwise: the tool rigid_bodies: pointer: names. Returns {} if nothing matches."""
+    rbs = cfg.get("rigid_bodies", {}) or {}
+    tools = cfg.get("pointer_tools", {}) or {}
+    name = None
+    if pointer_id is not None:
+        for k in tools:
+            if isinstance(rbs.get(k), int) and rbs[k] == int(pointer_id):
+                name = k
+    else:
+        ref = rbs.get("pointer")
+        if isinstance(ref, str):
+            name = ref
+        elif ref is not None:
+            name = next((k for k in tools if rbs.get(k) == ref), None)
+    if name not in tools:
+        return {}
+    t = dict(tools[name] or {})
+    t["name"] = name
+    t["tip_file"] = tool_path(cfg, t.get("tip_file"))
+    return t
 
 
 # ---------------------------------------------------------------- tracks ---
