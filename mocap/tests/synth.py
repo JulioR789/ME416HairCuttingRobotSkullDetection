@@ -71,8 +71,8 @@ class FakeNatNetClient:
     pose_fn(frame) -> list of (rb_id, R, t_mm, valid) for that frame.
     """
 
-    def __init__(self, pose_fn, rate=240.0):
-        self.pose_fn, self.rate = pose_fn, rate
+    def __init__(self, pose_fn, rate=240.0, markers_fn=None):
+        self.pose_fn, self.rate, self.markers_fn = pose_fn, rate, markers_fn
         self.new_frame_with_data_listener = None
         self._stop = threading.Event()
 
@@ -100,6 +100,11 @@ class FakeNatNetClient:
                 bodies.append(SimpleNamespace(id_num=rb_id, pos=tuple(np.asarray(t_mm) / 1000.0),
                                               rot=tuple(q), tracking_valid=bool(valid), error=0.0002))
             mocap = SimpleNamespace(rigid_body_data=SimpleNamespace(rigid_body_list=bodies))
+            if self.markers_fn:
+                # markers_fn(frame) -> list of (rb_id, marker_no, pos_m, param, residual_mm)
+                mocap.labeled_marker_data = SimpleNamespace(labeled_marker_list=[
+                    SimpleNamespace(id_num=(rb << 16) | k, pos=pos, param=param, residual=res)
+                    for rb, k, pos, param, res in self.markers_fn(frame)])
             if self.new_frame_with_data_listener:
                 self.new_frame_with_data_listener(
                     {"mocap_data": mocap, "frame_number": frame, "timestamp": frame / self.rate})

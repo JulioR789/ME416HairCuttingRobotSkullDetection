@@ -12,3 +12,5 @@ mocap/sessions/
 mocap/calib/*
 !mocap/calib/flowbee_connector.json
 !mocap/calib/pointer_tip.json
+!mocap/calib/stick_tip.json
+!mocap/calib/bennet1/
