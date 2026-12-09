@@ -170,8 +170,8 @@ accepts:
 
 Needs `calib\pointer_tip.json` (step 1) and the files from step 2.
 
-**Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (12.7 mm,
-radius 6.35 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
+**Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (the stick's is 9.3 mm,
+radius 4.65 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
 cup or countersink rather than a sharp dimple. The recorded points then sit one radius off
 the skin. The radius is `probe_radius_mm` of the pointer's entry under `pointer_tools:` in
 `config.yaml` (**0** for a sharp tip); `registration.probe_radius`, if set to a number,

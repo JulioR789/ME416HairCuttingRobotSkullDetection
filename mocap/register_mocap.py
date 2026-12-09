@@ -72,6 +72,23 @@ def load_tip(path):
     return np.asarray(d["tip_body_mm"], float), d
 
 
+def pointer_tip(cfg, pointer_id, tip_file=None):
+    """Pointer tip in its body frame (mm), and the file it came from (None = config.yaml).
+
+    Order: tip_file (--tip), registration.pointer_tip_mm, calib/pointer_tip.json."""
+    tip = cfg["registration"].get("pointer_tip_mm")
+    if tip_file is None and tip is not None:
+        return np.asarray(tip, float), None
+    path = tip_file or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
+    if not os.path.exists(path):
+        raise SystemExit(f"No stick tip at {path}. Set registration.pointer_tip_mm in config.yaml, "
+                         "or run: python pivot_calibrate.py --name pointer --live 20")
+    tip, d = load_tip(path)
+    if d.get("rb_id") not in (None, pointer_id):
+        raise SystemExit(f"{path} is the tip of rigid body {d['rb_id']}, but the stick is {pointer_id}.")
+    return tip, os.path.abspath(path)
+
+
 def points_in_glasses(rows_or_tracks, glasses_id, pointer_id, tip_body):
     tracks = rows_or_tracks if isinstance(rows_or_tracks, dict) else io.rows_to_tracks(rows_or_tracks)
     if glasses_id not in tracks or pointer_id not in tracks:
@@ -165,6 +182,10 @@ def load_session(session_dir, cfg, tip_file=None, skip=()):
     sess = io.load_json(os.path.join(session_dir, "session.json"))
     rc = cfg["registration"]
     gid, pid = sess["glasses_id"], sess["pointer_id"]
+    cfg_pid = cfg["rigid_bodies"].get("pointer")
+    if pid != cfg_pid:
+        print(f"WARNING: this session was recorded with rigid body {pid} as the pointer, not the stick "
+              f"({cfg_pid}). probe_radius {probe_radius(cfg):g} mm in config.yaml may be wrong for it.")
     if tip_file:
         tip, _ = load_tip(tip_file)
     else:
@@ -343,7 +364,7 @@ def finish_registration(touched, trace, mesh_lms, skin, cfg, sess, session_dir, 
 def capture_landmark(live, name, gid, pid, tip, rc):
     """Prompt, record capture_seconds, check stillness. Repeats until OK or skipped."""
     while True:
-        ans = wait_enter(f"\nTouch {landmark_prompt(name)} with the pointer tip, hold still, "
+        ans = wait_enter(f"\nTouch {landmark_prompt(name)} with the stick tip, hold still, "
                          f"press Enter  (s + Enter = skip): ").strip().lower()
         if ans == "s":
             return None, None
@@ -376,7 +397,7 @@ def record_trace(live, gid, pid, tip, rc):
     pressed in another window can't record points. Returns a list of row-lists (segments)."""
     target = rc.get("min_trace_points", 1000)
     counter = TraceCounter(gid, pid, tip, rc["trace_spacing_mm"])
-    print("\nTRACE: slide the ball over VISIBLE SKIN ONLY: the forehead below the hairline, both temples, "
+    print("\nTRACE: slide the stick's tip ball over VISIBLE SKIN ONLY: the forehead below the hairline, both temples, "
           "around and behind both ears, both cheekbones, and the back of the neck below the hairline.")
     print("Do NOT trace over hair: the ball rests on the hair a few mm above the skin and skews the fit.")
     print(f"Aim for at least {target} points (counted after {rc['trace_spacing_mm']:g} mm thinning).")
@@ -518,7 +539,7 @@ def verify(cfg, args):
                 raise SystemExit(f"Rigid body ID(s) {missing} not tracked.")
             while True:
                 print(SIDE_NOTE)
-                wait_enter(f"Touch {landmark_prompt(args.landmark)} and hold still, press Enter: ")
+                wait_enter(f"Touch {landmark_prompt(args.landmark)} with the stick tip, hold still, press Enter: ")
                 rows = live.record(rc["capture_seconds"])
                 pts = points_in_glasses(rows, gid, pid, tip)
                 p, motion, ok, why = reg.capture_point(pts, rc["max_capture_motion_mm"])
@@ -607,7 +628,7 @@ def main(argv=None):
     s.add_argument("session_dir")
     k = sub.add_parser("check", help="replay: draw the traced points on the mesh (PNGs); never saves a transform")
     k.add_argument("session_dir")
-    k.add_argument("--tip", help="pointer tip JSON (default: the tip stored in the session)")
+    k.add_argument("--tip", help="stick tip JSON (default: the tip stored in the session)")
     k.add_argument("--skip", action="append", default=[], metavar="LANDMARK")
     v = sub.add_parser("verify", help="touch one landmark again and report the error")
     v.add_argument("--landmark", required=True)
