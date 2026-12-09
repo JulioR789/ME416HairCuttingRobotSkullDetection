@@ -268,6 +268,10 @@ def finish_registration(touched, trace, mesh_lms, skin, cfg, sess, session_dir, 
         print(f"   surface RMS {icp['rms_mm']:.2f} mm (all points {icp['rms_all_mm']:.2f} mm), "
               f"mean signed distance {icp['mean_signed_mm']:+.2f} mm (+ = outside the "
               f"{'ball-center surface' if res['probe_radius_mm'] > 0 else 'skin mesh'})")
+    elif rc["icp_iterations"] <= 0:
+        print("\n2) ICP skipped (icp_iterations is 0 in config.yaml); using the landmark fit only.")
+        print("   !! WARNING: ICP off: trace not checked against landmarks, "
+              "a 12-05 style bad session would be saved.")
     else:
         print("\n2) ICP skipped (fewer than 10 traced points); using the landmark fit only.")
 

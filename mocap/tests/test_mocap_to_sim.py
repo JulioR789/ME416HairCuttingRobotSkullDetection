@@ -38,8 +38,13 @@ def test_chain_recovers_a_known_mesh_point(sim_mesh):
     glasses, flowbee = _pose(rng), _pose(rng)
     p_w = Rotation.from_quat(glasses[1]).apply(p_g) + glasses[0]     # world
     conn = Rotation.from_quat(flowbee[1]).inv().apply(p_w - flowbee[0])  # Flowbee body
-    p_sim = m2s.clipper_in_sim(flowbee, glasses, conn, T, offset)
+    # Shroud axis and blade axis: pick them in the mesh frame, carry them back to the Flowbee body
+    axes_mesh = Rotation.random(random_state=rng).as_matrix()[:2]
+    to_world = Rotation.from_quat(glasses[1]).as_matrix() @ (T[:3, :3] / s).T
+    axis_b, tang_b = (Rotation.from_quat(flowbee[1]).inv().apply(to_world @ a) for a in axes_mesh)
+    p_sim, n_sim, t_sim = m2s.clipper_pose_in_sim(flowbee, glasses, conn, axis_b, tang_b, T, offset)
     assert np.allclose(p_sim, target_mesh - offset, atol=1e-6)
+    assert np.allclose(n_sim, axes_mesh[0], atol=1e-6) and np.allclose(t_sim, axes_mesh[1], atol=1e-6)
     snapped, n, gap = m2s.snap_to_surface(mesh, offset, p_sim)
     assert abs(gap) < 1e-6 and np.allclose(snapped, p_sim, atol=1e-6)
     assert abs(np.linalg.norm(n) - 1) < 1e-6
@@ -108,5 +113,6 @@ def test_post_reaches_simulator_bridge():
 def test_demo_runs_without_motive(sim_mesh):
     mesh, offset = sim_mesh
     for t in (0.0, 3.0, 7.5):
-        p, n = m2s.demo_points(mesh, offset, t)
+        p, n, tang = m2s.demo_points(mesh, offset, t)
         assert p.shape == (3,) and abs(np.linalg.norm(n) - 1) < 1e-3
+        assert abs(np.linalg.norm(tang) - 1) < 1e-3 and abs(np.dot(n, tang)) < 1e-3

@@ -9,13 +9,30 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
+# Registration settings the tests run with, whatever config.yaml is tuned to in the lab. The tests
+# check the full pipeline (landmarks + ICP on the trace); a test that needs other values sets them.
+TEST_REGISTRATION = {
+    "icp_iterations": 50,
+    "icp_max_dist_mm": 10.0,
+    "min_trace_points": 1000,
+    "capture_seconds": 0.5,
+    "max_capture_motion_mm": 1.0,
+    "probe_radius": 0.0,        # sharp tip; ball-probe tests set their own
+}
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "known_limitation: records current behaviour that is NOT desired; "
+                                       "update the test when the limitation is fixed")
+
+
 def _base_cfg():
     with open(os.path.join(ROOT, "config.yaml")) as f:
         cfg = yaml.safe_load(f)
     for k, v in cfg["paths"].items():
         cfg["paths"][k] = os.path.join(ROOT, v)
     cfg["rigid_bodies"] = {"glasses": 22, "flowbee": 7, "pointer": 5}
-    cfg["registration"]["probe_radius"] = 0.0   # sharp tip; ball-probe tests set their own
+    cfg["registration"].update(TEST_REGISTRATION)
     return cfg
 
 
