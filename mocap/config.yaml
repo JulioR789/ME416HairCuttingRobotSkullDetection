@@ -9,10 +9,10 @@ natnet:
 # Motive rigid body Streaming IDs (Motive > Properties of the rigid body > Streaming ID).
 # null = not set yet; the tools stop and ask you to set it (or pass --id).
 rigid_bodies:
-  glasses: 23      # safety glasses (head)
-  flowbee: 24      # Flowbee marker tree
-  pointer: 24      # pointer used to touch landmarks: for now the Flowbee body (24), tip = its marker 3 (pivot moved onto it)
-                   # (later: the calibration stick's rigid body ID; see probe_radius below)
+  glasses: 30      # safety glasses (head)
+  flowbee: 24      # Flowbee marker tree (clipper tracking only, never the pointer)
+  pointer: 23      # calibration stick: touches the landmarks and traces the skin
+                   # (see pointer_tip_mm and probe_radius below)
 
 paths:
   calib_dir: calib            # pivot results (<name>_tip.json) and T_mesh_glasses.json
@@ -33,11 +33,13 @@ pivot:
 
 registration:
   landmark_order: [nose_tip, chin, left_tragus, right_tragus, nape]
+  # Pointer tip in its rigid body frame (mm). [0, 0, 0]: Motive's pivot is on the stick's tip marker,
+  # so no pivot calibration is needed. null = read calib/pointer_tip.json (pivot_calibrate.py) instead.
+  pointer_tip_mm: [0, 0, 0]
   # Pointer tip shape. The calibrated "tip" is the CENTER of the pointer's tip marker ball, so the
   # recorded points sit one radius off the skin; registration and verify fit them to the
   # skin offset outward by this radius. 0 = sharp tip.
-  probe_radius: 7.8         # mm = half the Flowbee tree's 15.6 mm tip ball (no pointer stick yet).
-                            # With the calibration stick (9.5 mm tip ball) this becomes 4.75.
+  probe_radius: 4.65        # mm = half the calibration stick's 9.3 mm tip ball (measured)
   capture_seconds: 0.15     # short averaging window so quick touches succeed easily
   max_capture_motion_mm: 8.0  # permissive motion limit to get through initial testing
   landmark_flag_mm: 10.0    # flag a landmark whose residual after the landmark fit is larger

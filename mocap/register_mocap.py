@@ -1,7 +1,7 @@
 """Register the head mesh (safe_skull_boundary.stl frame) to the glasses rigid body.
 
-Needs: the pointer's pivot calibration (calib\\pointer_tip.json, from pivot_calibrate.py),
-rigid body IDs in config.yaml, and mesh landmarks (python landmarks.py).
+Needs: the calibration stick (rigid_bodies.pointer, pointer_tip_mm and probe_radius in config.yaml),
+the other rigid body IDs in config.yaml, and mesh landmarks (python landmarks.py).
 
 Commands (from this folder, Anaconda python):
   python register_mocap.py collect            # live: touch landmarks, trace skin, then solve
@@ -71,6 +71,23 @@ def load_tip(path):
     return np.asarray(d["tip_body_mm"], float), d
 
 
+def pointer_tip(cfg, pointer_id, tip_file=None):
+    """Pointer tip in its body frame (mm), and the file it came from (None = config.yaml).
+
+    Order: tip_file (--tip), registration.pointer_tip_mm, calib/pointer_tip.json."""
+    tip = cfg["registration"].get("pointer_tip_mm")
+    if tip_file is None and tip is not None:
+        return np.asarray(tip, float), None
+    path = tip_file or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
+    if not os.path.exists(path):
+        raise SystemExit(f"No stick tip at {path}. Set registration.pointer_tip_mm in config.yaml, "
+                         "or run: python pivot_calibrate.py --name pointer --live 20")
+    tip, d = load_tip(path)
+    if d.get("rb_id") not in (None, pointer_id):
+        raise SystemExit(f"{path} is the tip of rigid body {d['rb_id']}, but the stick is {pointer_id}.")
+    return tip, os.path.abspath(path)
+
+
 def points_in_glasses(rows_or_tracks, glasses_id, pointer_id, tip_body):
     tracks = rows_or_tracks if isinstance(rows_or_tracks, dict) else io.rows_to_tracks(rows_or_tracks)
     if glasses_id not in tracks or pointer_id not in tracks:
@@ -107,6 +124,10 @@ def load_session(session_dir, cfg, tip_file=None, skip=()):
     sess = io.load_json(os.path.join(session_dir, "session.json"))
     rc = cfg["registration"]
     gid, pid = sess["glasses_id"], sess["pointer_id"]
+    cfg_pid = cfg["rigid_bodies"].get("pointer")
+    if pid != cfg_pid:
+        print(f"WARNING: this session was recorded with rigid body {pid} as the pointer, not the stick "
+              f"({cfg_pid}). probe_radius {probe_radius(cfg):g} mm in config.yaml may be wrong for it.")
     if tip_file:
         tip, _ = load_tip(tip_file)
     else:
@@ -281,7 +302,7 @@ def finish_registration(touched, trace, mesh_lms, skin, cfg, sess, session_dir, 
 def capture_landmark(live, name, gid, pid, tip, rc):
     """Prompt, record capture_seconds, check stillness. Repeats until OK or skipped."""
     while True:
-        ans = wait_enter(f"\nTouch {landmark_prompt(name)} with the pointer tip, hold still, "
+        ans = wait_enter(f"\nTouch {landmark_prompt(name)} with the stick tip, hold still, "
                          f"press Enter  (s + Enter = skip): ").strip().lower()
         if ans == "s":
             return None, None
@@ -314,7 +335,7 @@ def record_trace(live, gid, pid, tip, rc):
     pressed in another window can't record points. Returns a list of row-lists (segments)."""
     target = rc.get("min_trace_points", 1000)
     counter = TraceCounter(gid, pid, tip, rc["trace_spacing_mm"])
-    print("\nTRACE: slide the ball over VISIBLE SKIN ONLY: the forehead below the hairline, both temples, "
+    print("\nTRACE: slide the stick's tip ball over VISIBLE SKIN ONLY: the forehead below the hairline, both temples, "
           "around and behind both ears, both cheekbones, and the back of the neck below the hairline.")
     print("Do NOT trace over hair: the ball rests on the hair a few mm above the skin and skews the fit.")
     print(f"Aim for at least {target} points (counted after {rc['trace_spacing_mm']:g} mm thinning).")
@@ -376,16 +397,13 @@ def collect(cfg, args):
     from natnet_live import LiveMocap
     rc, n = cfg["registration"], cfg["natnet"]
     gid, pid = io.rb_id(cfg, "glasses", args.glasses_id), io.rb_id(cfg, "pointer", args.pointer_id)
-    tip_file = args.tip or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
-    if not os.path.exists(tip_file):
-        raise SystemExit(f"No pointer calibration at {tip_file}. Run: python pivot_calibrate.py --name pointer --live 20")
-    tip, _ = load_tip(tip_file)
+    tip, tip_file = pointer_tip(cfg, pid, args.tip)
     mesh_lms, skin, lm_path, mesh_path = load_mesh_inputs(cfg)
 
     session_dir = os.path.join(io.cfg_path(cfg, "sessions_dir"), time.strftime("reg_%Y%m%d_%H%M%S"))
     os.makedirs(session_dir, exist_ok=True)
     sess = {"glasses_id": gid, "pointer_id": pid, "tip_body_mm": tip.tolist(),
-            "pointer_tip_file": os.path.abspath(tip_file), "created": io.timestamp(),
+            "pointer_tip_file": tip_file, "created": io.timestamp(),
             "landmarks": {}, "trace": []}
 
     live = LiveMocap(n["server"], n["client"], n.get("multicast", False)).start()
@@ -393,7 +411,7 @@ def collect(cfg, args):
         missing = live.wait_for_bodies([gid, pid])
         if missing:
             raise SystemExit(f"Rigid body ID(s) {missing} not tracked. Check Motive and config.yaml.")
-        print(f"Tracking glasses {gid} and pointer {pid}. Session folder: {session_dir}")
+        print(f"Tracking glasses {gid} and stick {pid}. Session folder: {session_dir}")
         print(SIDE_NOTE)
         touched = {}
         for name in [n for n in rc["landmark_order"] if n not in args.skip]:
@@ -426,10 +444,12 @@ def verify(cfg, args):
     T_path = args.transform or os.path.join(io.cfg_path(cfg, "calib_dir"), "T_mesh_glasses.json")
     Td = io.load_json(T_path)
     T = np.asarray(Td["T_mesh_glasses"], float)
-    gid = io.rb_id(cfg, "glasses", args.glasses_id or Td.get("glasses_id"))
-    pid = io.rb_id(cfg, "pointer", args.pointer_id or Td.get("pointer_id"))
-    tip_file = args.tip or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
-    tip, _ = load_tip(tip_file)
+    gid = io.rb_id(cfg, "glasses", args.glasses_id)
+    if Td.get("glasses_id") != gid:
+        raise SystemExit(f"{T_path} was made with the old rigid body IDs (glasses {Td.get('glasses_id')}, "
+                         f"now {gid}). Redo the registration: python register_mocap.py collect")
+    pid = io.rb_id(cfg, "pointer", args.pointer_id)
+    tip, _ = pointer_tip(cfg, pid, args.tip)
     mesh_lms, skin, _, _ = load_mesh_inputs(cfg)
     if args.landmark not in mesh_lms:
         raise SystemExit(f"Unknown landmark {args.landmark}; have {sorted(mesh_lms)}")
@@ -446,7 +466,7 @@ def verify(cfg, args):
                 raise SystemExit(f"Rigid body ID(s) {missing} not tracked.")
             while True:
                 print(SIDE_NOTE)
-                wait_enter(f"Touch {landmark_prompt(args.landmark)} and hold still, press Enter: ")
+                wait_enter(f"Touch {landmark_prompt(args.landmark)} with the stick tip, hold still, press Enter: ")
                 rows = live.record(rc["capture_seconds"])
                 pts = points_in_glasses(rows, gid, pid, tip)
                 p, motion, ok, why = reg.capture_point(pts, rc["max_capture_motion_mm"])
@@ -534,14 +554,14 @@ def main(argv=None):
     s.add_argument("session_dir")
     k = sub.add_parser("check", help="replay: draw the traced points on the mesh (PNGs); never saves a transform")
     k.add_argument("session_dir")
-    k.add_argument("--tip", help="pointer tip JSON (default: the tip stored in the session)")
+    k.add_argument("--tip", help="stick tip JSON (default: the tip stored in the session)")
     k.add_argument("--skip", action="append", default=[], metavar="LANDMARK")
     v = sub.add_parser("verify", help="touch one landmark again and report the error")
     v.add_argument("--landmark", required=True)
     v.add_argument("--csv", help="use a recorded CSV instead of live data")
     v.add_argument("--transform", help="T_mesh_glasses.json (default calib/)")
     for p in (c, s, v):
-        p.add_argument("--tip", help="pointer tip JSON (default calib/pointer_tip.json; "
+        p.add_argument("--tip", help="stick tip JSON (default: pointer_tip_mm in config.yaml; "
                                      "solve defaults to the tip stored in the session)")
     for p in (c, v):
         p.add_argument("--glasses-id", type=int)

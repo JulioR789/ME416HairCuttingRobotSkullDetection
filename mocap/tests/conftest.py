@@ -16,6 +16,7 @@ def _base_cfg():
         cfg["paths"][k] = os.path.join(ROOT, v)
     cfg["rigid_bodies"] = {"glasses": 22, "flowbee": 7, "pointer": 5}
     cfg["registration"]["probe_radius"] = 0.0   # sharp tip; ball-probe tests set their own
+    cfg["registration"]["pointer_tip_mm"] = None   # these tests write their own pointer_tip.json
     return cfg
 
 

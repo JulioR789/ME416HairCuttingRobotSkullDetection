@@ -6,14 +6,11 @@ and stream the Flowbee's cutting point into the simulator (`../simulate_haircut.
 
 ## Status (read first)
 
-* **No pointer stick yet.** The Flowbee marker tree (rigid body 24) is used as the pointer, with its
-  tip on marker 3 and `registration.probe_radius: 7.8` (half its 15.6 mm ball). A dedicated
-  calibration stick (9.5 mm tip ball) is being printed; when it arrives only `config.yaml`
-  changes (`rigid_bodies.pointer` -> the stick's ID, `probe_radius` -> 4.75).
+* **The calibration stick (rigid body 23) is now the registration pointer**; the Flowbee (24) is only tracked for the clipper.
 * **Registration is provisional.** With the Flowbee as the pointer its markers sit next to the
   glasses' markers and Motive confused them; the last registration failed its quality checks.
   Treat any skull <-> glasses alignment made with the Flowbee as approximate.
-* The glasses body (23) has two nearly equal marker distances (1-3 = 37.19, 1-4 = 37.22 mm),
+* The glasses body (30) has two nearly equal marker distances (1-3 = 37.19, 1-4 = 37.22 mm),
   which hurts its tracking; marker 4 is being moved outward.
 
 ## Setup
@@ -75,7 +72,7 @@ that was hidden, then called `sys.exit(1)`, so the tools exited silently with co
 
 In Motive, select each rigid body and copy its **Streaming ID** into `config.yaml` →
 `rigid_bodies` (`glasses`, `flowbee`, `pointer`). They are set for the current lab setup
-(glasses 23, Flowbee 24, pointer 24 = the Flowbee); re-check them whenever a body is re-created.
+(glasses 30, Flowbee 24, pointer 23 = the calibration stick); re-check them whenever a body is re-created.
 An ID set to `null` makes a tool stop and ask rather than guess. ID 22 was only the test body, so don't copy it in for
 the glasses. Every command also accepts `--id`.
 
@@ -162,10 +159,10 @@ accepts:
 
 Needs `calib\pointer_tip.json` (step 1) and the files from step 2.
 
-**Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (12.7 mm,
-radius 6.35 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
+**Ball-tipped pointer (`probe_radius`).** If the pointer's tip is a marker ball (the stick's is 9.3 mm,
+radius 4.65 mm), the pivot calibration finds the ball's **center**: pivot it seated in a
 cup or countersink rather than a sharp dimple. The recorded points then sit one radius off
-the skin. Set `registration.probe_radius` in `config.yaml` (default 6.35; **0** for a sharp
+the skin. Set `registration.probe_radius` in `config.yaml` (4.65 for the stick; **0** for a sharp
 tip). `solve`, `collect` and `verify` then fit the ball centers to the skin mesh offset
 outward along its normals by the radius, both for the landmarks and for ICP. The offset is
 scale x radius in the mesh frame. The radius is saved in `T_mesh_glasses.json`, and
