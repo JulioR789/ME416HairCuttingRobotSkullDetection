@@ -8,6 +8,7 @@ addresses are replaced) against a fake Motive stream holding the glasses, the st
 import contextlib
 import io as stdio
 import os
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -123,9 +124,11 @@ def recordings(c):
 
 def test_config_makes_the_stick_the_pointer():
     cfg = io.load_config()
-    assert cfg["rigid_bodies"] == {"glasses": GLASSES, "flowbee": FLOWBEE, "pointer": STICK}
-    assert cfg["registration"]["pointer_tip_mm"] == [0, 0, 0]
-    assert cfg["registration"]["probe_radius"] == BALL_R
+    ids = {k: io.rb_id(cfg, k) for k in ("glasses", "flowbee", "stick", "pointer")}
+    assert ids == {"glasses": GLASSES, "flowbee": FLOWBEE, "stick": STICK, "pointer": STICK}
+    tip, tip_file = register_mocap.pointer_tip(cfg, STICK)
+    assert tip.tolist() == [0, 0, 0] and tip_file is None              # from pointer_tip_mm
+    assert register_mocap.probe_radius(cfg) == BALL_R
 
 
 def test_touches_and_trace_come_from_the_stick_tip(setup, collected):
@@ -146,8 +149,9 @@ def test_probe_radius_is_applied(setup, collected):
     # the ball-center touches land on the true head pose only if the radius is taken off
     ang, pos = errors(res["s"], res["R"], res["t"], setup.skin, SESSION_S)
     assert abs(res["s"] - SESSION_S) < 0.01 and ang < 1.0 and pos < 2.0
-    no_radius = dict(setup.cfg, registration=dict(setup.cfg["registration"], probe_radius=0))
-    bad = register_mocap.solve_session(collected.session, no_radius, out_path=str(setup.tmp / "no_radius.json"))
+    no_radius = shutil.copytree(collected.session, str(setup.tmp / "no_radius"))     # the session stores the radius
+    io.save_json(os.path.join(no_radius, "session.json"), dict(collected.sess, probe_radius_mm=0))
+    bad = register_mocap.solve_session(no_radius, setup.cfg, out_path=str(setup.tmp / "no_radius.json"))
     assert abs(bad["s"] - SESSION_S) > 0.03
 
 
@@ -158,6 +162,7 @@ def test_flowbee_is_never_the_pointer(setup, collected):
     assert np.linalg.norm(pts - P_F, axis=1).min() > 50.0
     said = collected.text + "".join(collected.prompts)
     assert "stick tip" in collected.prompts[0] and "flowbee" not in said.lower()
+    assert "not the stick" not in said                                 # no false wrong-pointer warning
 
 
 def test_collect_stops_if_only_the_flowbee_is_tracked(setup, monkeypatch):

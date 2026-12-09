@@ -75,17 +75,19 @@ def load_tip(path):
 def pointer_tip(cfg, pointer_id, tip_file=None):
     """Pointer tip in its body frame (mm), and the file it came from (None = config.yaml).
 
-    Order: tip_file (--tip), registration.pointer_tip_mm, calib/pointer_tip.json."""
+    Order: tip_file (--tip), registration.pointer_tip_mm, the pointer tool's tip_file."""
     tip = cfg["registration"].get("pointer_tip_mm")
     if tip_file is None and tip is not None:
         return np.asarray(tip, float), None
-    path = tip_file or os.path.join(io.cfg_path(cfg, "calib_dir"), "pointer_tip.json")
+    tool = io.pointer_tool(cfg, pointer_id) or io.pointer_tool(cfg)
+    path = tip_file or tool.get("tip_file") or default_tip_file(cfg)
     if not os.path.exists(path):
-        raise SystemExit(f"No stick tip at {path}. Set registration.pointer_tip_mm in config.yaml, "
-                         "or run: python pivot_calibrate.py --name pointer --live 20")
+        raise SystemExit(f"No tip calibration at {path}. Set registration.pointer_tip_mm in config.yaml, or run: "
+                         f"python pivot_calibrate.py --name {tool.get('name', 'pointer')} "
+                         f"--from-motive  (tip = a marker / the body origin) or --live 20 (pivoting)")
     tip, d = load_tip(path)
     if d.get("rb_id") not in (None, pointer_id):
-        raise SystemExit(f"{path} is the tip of rigid body {d['rb_id']}, but the stick is {pointer_id}.")
+        raise SystemExit(f"{path} is the tip of rigid body {d['rb_id']}, but the pointer is {pointer_id}.")
     return tip, os.path.abspath(path)
 
 
@@ -182,7 +184,7 @@ def load_session(session_dir, cfg, tip_file=None, skip=()):
     sess = io.load_json(os.path.join(session_dir, "session.json"))
     rc = cfg["registration"]
     gid, pid = sess["glasses_id"], sess["pointer_id"]
-    cfg_pid = cfg["rigid_bodies"].get("pointer")
+    cfg_pid = io.rb_id(cfg, "pointer")
     if pid != cfg_pid:
         print(f"WARNING: this session was recorded with rigid body {pid} as the pointer, not the stick "
               f"({cfg_pid}). probe_radius {probe_radius(cfg):g} mm in config.yaml may be wrong for it.")
@@ -460,23 +462,20 @@ def collect(cfg, args):
     rc, n = cfg["registration"], cfg["natnet"]
     gid, pid = io.rb_id(cfg, "glasses", args.glasses_id), io.rb_id(cfg, "pointer", args.pointer_id)
     tool = io.pointer_tool(cfg, pid) or io.pointer_tool(cfg)
-    tip_file = args.tip or tool.get("tip_file") or default_tip_file(cfg)
-    if not os.path.exists(tip_file):
-        nm = tool.get("name", "pointer")
-        raise SystemExit(f"No tip calibration at {tip_file}. Run: python pivot_calibrate.py --name {nm} "
-                         f"--from-motive  (tip = a marker / the body origin) or --live 20 (pivoting)")
-    tip, tip_info = load_tip(tip_file)
+    tip, tip_file = pointer_tip(cfg, pid, args.tip)
+    layout_file = tip_file or tool.get("tip_file")      # marker layout for check_pointer_body
+    tip_info = load_tip(layout_file)[1] if layout_file and os.path.exists(layout_file) else None
     r = cfg["registration"].get("probe_radius")
     r = float(r) if r is not None else float(tool.get("probe_radius_mm") or 0.0)
     print(f"Pointer: {tool.get('name', 'pointer')} (Streaming ID {pid}), tip {np.round(tip, 2)} mm in its "
-          f"body frame ({os.path.basename(tip_file)}), probe radius {r:g} mm")
+          f"body frame ({os.path.basename(tip_file or 'config.yaml')}), probe radius {r:g} mm")
     mesh_lms, skin, lm_path, mesh_path = load_mesh_inputs(cfg)
 
     session_dir = os.path.join(io.cfg_path(cfg, "sessions_dir"), time.strftime("reg_%Y%m%d_%H%M%S"))
     os.makedirs(session_dir, exist_ok=True)
     sess = {"glasses_id": gid, "pointer_id": pid, "pointer_name": tool.get("name"),
             "probe_radius_mm": r, "tip_body_mm": tip.tolist(),
-            "pointer_tip_file": os.path.abspath(tip_file), "created": io.timestamp(),
+            "pointer_tip_file": tip_file, "created": io.timestamp(),
             "landmarks": {}, "trace": []}
 
     live = LiveMocap(n["server"], n["client"], n.get("multicast", False)).start()
@@ -518,11 +517,13 @@ def verify(cfg, args):
     T_path = args.transform or os.path.join(io.cfg_path(cfg, "calib_dir"), "T_mesh_glasses.json")
     Td = io.load_json(T_path)
     T = np.asarray(Td["T_mesh_glasses"], float)
-    gid = io.rb_id(cfg, "glasses", args.glasses_id or Td.get("glasses_id"))
+    gid = io.rb_id(cfg, "glasses", args.glasses_id)
+    if Td.get("glasses_id") != gid:
+        raise SystemExit(f"{T_path} was made with the old rigid body IDs (glasses {Td.get('glasses_id')}, "
+                         f"now {gid}). Redo the registration: python register_mocap.py collect")
     pid = io.rb_id(cfg, "pointer", args.pointer_id)
     tool = io.pointer_tool(cfg, pid) or io.pointer_tool(cfg)
-    tip_file = args.tip or tool.get("tip_file") or default_tip_file(cfg)
-    tip, _ = load_tip(tip_file)
+    tip, _ = pointer_tip(cfg, pid, args.tip)
     mesh_lms, skin, _, _ = load_mesh_inputs(cfg)
     if args.landmark not in mesh_lms:
         raise SystemExit(f"Unknown landmark {args.landmark}; have {sorted(mesh_lms)}")
@@ -635,7 +636,7 @@ def main(argv=None):
     v.add_argument("--csv", help="use a recorded CSV instead of live data")
     v.add_argument("--transform", help="T_mesh_glasses.json (default calib/)")
     for p in (c, s, v):
-        p.add_argument("--tip", help="pointer tip JSON (default: the pointer tool's tip_file in config.yaml; "
+        p.add_argument("--tip", help="pointer tip JSON (default: pointer_tip_mm in config.yaml; "
                                      "solve defaults to the tip stored in the session)")
     for p in (c, v):
         p.add_argument("--glasses-id", type=int)
