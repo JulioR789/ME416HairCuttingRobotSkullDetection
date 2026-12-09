@@ -50,7 +50,7 @@ pivot:
 registration:
   landmark_order: [nose_tip, chin, left_tragus, right_tragus, nape]
   # Pointer tip in its rigid body frame (mm). [0, 0, 0]: Motive's pivot is on the stick's tip marker,
-  # so no pivot calibration is needed. null = read calib/pointer_tip.json (pivot_calibrate.py) instead.
+  # so no pivot calibration is needed. null = read the pointer tool's tip_file instead.
   pointer_tip_mm: [0, 0, 0]
   # Pointer tip shape. The calibrated "tip" is the CENTER of the pointer's tip marker ball, so the
   # recorded points sit one radius off the skin; registration and verify fit them to the

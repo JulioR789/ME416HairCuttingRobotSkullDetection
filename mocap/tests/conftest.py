@@ -18,6 +18,7 @@ TEST_REGISTRATION = {
     "capture_seconds": 0.5,
     "max_capture_motion_mm": 1.0,
     "probe_radius": 0.0,        # sharp tip; ball-probe tests set their own
+    "pointer_tip_mm": None,     # these tests write their own pointer_tip.json
 }
 
 
